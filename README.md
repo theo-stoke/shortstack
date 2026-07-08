@@ -17,7 +17,10 @@ Prereqs: [Go](https://go.dev/dl/) 1.22+ and the [Graphite CLI](https://graphite.
 authenticated, only needed for the `o` open-PR key. macOS assumed (`open`, `pbcopy`).
 
 ```sh
-git clone <this-repo> && cd shortstack
+go install github.com/theo-stoke/shortstack@latest   # once published
+
+# or from a clone:
+git clone https://github.com/theo-stoke/shortstack && cd shortstack
 go install .                          # → ~/go/bin/shortstack
 
 # if ~/go/bin isn't on your PATH:

@@ -1,4 +1,4 @@
-module shortstack
+module github.com/theo-stoke/shortstack
 
 go 1.25.6
 
