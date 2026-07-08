@@ -2,18 +2,20 @@ package main
 
 import (
 	"testing"
-	"time"
 )
 
-// main(trunk) ← mid ← leaf, plus an orphan that must be excluded.
-// mid is submitted & clean; leaf needs restack (stale parent rev) and submit.
+// main(trunk) ← mid ← leaf, plus a sibling stack "side" off main and an
+// orphan that must be excluded. mid is submitted & clean; leaf needs restack
+// (stale parent rev) and submit.
 const fixture = `{
   "branches": [
-    ["main", {"children": ["mid"], "branchRevision": "aaa", "validationResult": "TRUNK"}],
+    ["main", {"children": ["mid", "side"], "branchRevision": "aaa", "validationResult": "TRUNK"}],
     ["mid", {"children": ["leaf"], "branchRevision": "bbb", "parentBranchName": "main", "parentBranchRevision": "aaa",
              "validationResult": "VALID", "lastSubmittedVersion": {"headSha": "bbb"}}],
     ["leaf", {"children": [], "branchRevision": "ccc", "parentBranchName": "mid", "parentBranchRevision": "stale",
               "validationResult": "VALID"}],
+    ["side", {"children": [], "branchRevision": "eee", "parentBranchName": "main", "parentBranchRevision": "aaa",
+              "validationResult": "VALID", "lastSubmittedVersion": {"headSha": "eee"}}],
     ["orphan", {"children": [], "branchRevision": "ddd", "validationResult": "BAD_PARENT_NAME"}]
   ]
 }`
@@ -27,24 +29,33 @@ func TestDisplayOrder(t *testing.T) {
 		t.Fatalf("trunk = %q, want main", trunk)
 	}
 
-	rows := displayOrder(branches, trunk, map[string]time.Time{})
-	names := make([]string, len(rows))
-	for i, r := range rows {
-		names[i] = r.Name
+	rows := displayOrder(branches, trunk, map[string]refMeta{})
+
+	wantNames := []string{"leaf", "mid", "side", "main"}
+	wantRails := []string{"○", "○", "│ ○", "○─╯"}
+	if len(rows) != len(wantNames) {
+		t.Fatalf("got %d rows, want %d (orphan excluded)", len(rows), len(wantNames))
 	}
-	want := []string{"leaf", "mid", "main"}
-	if len(names) != 3 || names[0] != want[0] || names[1] != want[1] || names[2] != want[2] {
-		t.Fatalf("order = %v, want %v (orphan excluded, leaves first, trunk last)", names, want)
+	for i := range rows {
+		if rows[i].Name != wantNames[i] {
+			t.Errorf("row %d = %q, want %q (leaves first, trunk last)", i, rows[i].Name, wantNames[i])
+		}
+		if rows[i].Rail != wantRails[i] {
+			t.Errorf("rail[%s] = %q, want %q", rows[i].Name, rows[i].Rail, wantRails[i])
+		}
 	}
 
-	leaf, mid, main := rows[0], rows[1], rows[2]
+	leaf, mid, side, main := rows[0], rows[1], rows[2], rows[3]
 	if !leaf.NeedsRestack || !leaf.NeedsSubmit {
 		t.Errorf("leaf: restack=%v submit=%v, want both true", leaf.NeedsRestack, leaf.NeedsSubmit)
 	}
 	if mid.NeedsRestack || mid.NeedsSubmit {
 		t.Errorf("mid: restack=%v submit=%v, want both false", mid.NeedsRestack, mid.NeedsSubmit)
 	}
-	if !main.IsTrunk || main.NeedsRestack || main.NeedsSubmit {
+	if side.Col != 1 {
+		t.Errorf("side.Col = %d, want 1 (forked sibling stack)", side.Col)
+	}
+	if !main.IsTrunk || main.Col != 0 || main.NeedsRestack || main.NeedsSubmit {
 		t.Errorf("trunk flags wrong: %+v", main)
 	}
 }

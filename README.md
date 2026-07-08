@@ -19,20 +19,20 @@ go build && ./stax     # run inside a gt-initialized repo
 
 | Key | Action |
 |-----|--------|
-| `j` / `k` | move |
-| `enter` | checkout branch (`git switch`) |
-| `s` | `gt sync` |
+| `j` / `k` / wheel | move |
+| `enter` / click selected row | checkout branch (`git switch`) |
+| `s` | `gt sync -f` (prunes merged/closed branches) |
 | `r` | `gt restack` |
 | `R` | reload |
 | `q` | quit |
 
-Row markers: `◉` current branch · `⟳` needs restack · `⇡` needs submit · `✓` submitted & clean.
+Rows show the tip commit subject on a tree rail, like the sidebar. Markers:
+`●`/`▸` current branch · `⟳` needs restack · `⇡` needs submit · `✓` submitted & clean.
+The view auto-refreshes every 2s, so changes made by `gt`/git elsewhere show up live.
 
 ## Roadmap (ripping the rest of the sidebar)
 
-- [ ] PR number / title / CI status via the Graphite API (needs auth token from `~/.graphite_user_config`)
+- [ ] PR number / CI status via the Graphite API (needs auth token from `~/.graphite_user_config`)
 - [ ] Submit (`gt submit`) with confirm
-- [ ] Branch rails in the gutter (fork/merge lines like the sidebar)
-- [ ] Uncommitted changes as a collapsible file tree
-- [ ] Auto-refresh via fsnotify on `.git`
+- [ ] Uncommitted changes as a collapsible file tree, inline row above trunk
 - [ ] Commit / amend / absorb from inside the TUI

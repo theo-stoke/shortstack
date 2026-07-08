@@ -26,10 +26,17 @@ type branchInfo struct {
 	} `json:"lastSubmittedVersion"`
 }
 
+type refMeta struct {
+	Time    time.Time
+	Subject string
+}
+
 // Branch is one row in the stack view, in display order (leaves first, trunk last).
 type Branch struct {
 	Name         string
-	Depth        int // hops from trunk; trunk = 0
+	Subject      string // tip commit subject; shown instead of the name, like the sidebar
+	Col          int    // rail column in the tree gutter
+	Rail         string // unstyled gutter cells; '○' placeholder at rune Col*2
 	IsTrunk      bool
 	NeedsRestack bool // parent moved since this branch was stacked
 	NeedsSubmit  bool // never submitted, or commits since last submit
@@ -71,25 +78,106 @@ func parseCache(data []byte) (map[string]branchInfo, string, error) {
 }
 
 // displayOrder walks the tree from trunk, children before parents, so the
-// deepest branch of each stack renders on top and trunk renders last —
-// matching the Graphite sidebar.
-func displayOrder(branches map[string]branchInfo, trunk string, times map[string]time.Time) []Branch {
-	var out []Branch
-	seen := map[string]bool{} // guard against cycles in a corrupt cache
-	var walk func(name string, depth int)
-	walk = func(name string, depth int) {
-		if seen[name] {
-			return
-		}
-		seen[name] = true
-		info := branches[name]
-		for _, child := range info.Children {
-			ci, ok := branches[child]
-			if ok && ci.ValidationResult == "VALID" {
-				walk(child, depth+1)
+// deepest branch of each stack renders on top and trunk renders last — then
+// paints the rail gutter: a chain shares its parent's column, each extra
+// sibling stack forks one column right and curves back in at its parent's row.
+func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]refMeta) []Branch {
+	valid := func(name string) []string {
+		var out []string
+		for _, ch := range branches[name].Children {
+			if ci, ok := branches[ch]; ok && ci.ValidationResult == "VALID" {
+				out = append(out, ch)
 			}
 		}
-		b := Branch{Name: name, Depth: depth, IsTrunk: depth == 0, Time: times[name]}
+		return out
+	}
+
+	// column assignment: first child continues the parent's column, each
+	// later sibling starts after the previous sibling's subtree width
+	cols := map[string]int{}
+	laid := map[string]bool{} // guard against cycles in a corrupt cache
+	var layout func(name string, col int) int
+	layout = func(name string, col int) int {
+		if laid[name] {
+			return 0
+		}
+		laid[name] = true
+		cols[name] = col
+		w := 0
+		for _, ch := range valid(name) {
+			w += layout(ch, col+w)
+		}
+		return max(w, 1)
+	}
+	layout(trunk, 0)
+
+	var order []string
+	walked := map[string]bool{}
+	var walk func(name string)
+	walk = func(name string) {
+		if walked[name] {
+			return
+		}
+		walked[name] = true
+		for _, ch := range valid(name) {
+			walk(ch)
+		}
+		order = append(order, name)
+	}
+	walk(trunk)
+
+	index := map[string]int{}
+	ncols := 0
+	for i, name := range order {
+		index[name] = i
+		ncols = max(ncols, cols[name]+1)
+	}
+
+	grid := make([][]rune, len(order))
+	for i := range grid {
+		grid[i] = []rune(strings.Repeat(" ", ncols*2))
+	}
+	for _, name := range order {
+		grid[index[name]][cols[name]*2] = '○'
+	}
+	for _, name := range order {
+		if name == trunk {
+			continue
+		}
+		p, ok := index[branches[name].ParentBranchName]
+		if !ok {
+			continue
+		}
+		c := cols[name] * 2
+		for r := index[name] + 1; r < p; r++ {
+			if grid[r][c] == ' ' {
+				grid[r][c] = '│'
+			}
+		}
+		if pc := cols[branches[name].ParentBranchName] * 2; c > pc {
+			for x := pc + 1; x < c; x++ {
+				switch grid[p][x] {
+				case ' ':
+					grid[p][x] = '─'
+				case '╯':
+					grid[p][x] = '┴'
+				}
+			}
+			grid[p][c] = '╯'
+		}
+	}
+
+	out := make([]Branch, len(order))
+	for i, name := range order {
+		info := branches[name]
+		b := Branch{
+			Name:    name,
+			Subject: meta[name].Subject,
+			Col:     cols[name],
+			Rail:    strings.TrimRight(string(grid[i]), " "),
+			IsTrunk: name == trunk,
+			Time:    meta[name].Time,
+		}
 		if !b.IsTrunk {
 			if parent, ok := branches[info.ParentBranchName]; ok {
 				b.NeedsRestack = info.ParentBranchRevision != parent.BranchRevision
@@ -97,9 +185,8 @@ func displayOrder(branches map[string]branchInfo, trunk string, times map[string
 			b.Submitted = info.LastSubmittedVersion != nil
 			b.NeedsSubmit = !b.Submitted || info.LastSubmittedVersion.HeadSha != info.BranchRevision
 		}
-		out = append(out, b)
+		out[i] = b
 	}
-	walk(trunk, 0)
 	return out
 }
 
@@ -126,14 +213,16 @@ func loadRepoState(dir string) (*RepoState, error) {
 		return nil, err
 	}
 
-	times := map[string]time.Time{}
-	if refs, err := git(dir, "for-each-ref", "refs/heads", "--format=%(refname:short)|%(committerdate:unix)"); err == nil {
+	meta := map[string]refMeta{}
+	if refs, err := git(dir, "for-each-ref", "refs/heads", "--format=%(refname:short)|%(committerdate:unix)|%(subject)"); err == nil {
 		for _, line := range strings.Split(refs, "\n") {
-			name, ts, ok := strings.Cut(line, "|")
-			if ok {
-				if unix, err := strconv.ParseInt(ts, 10, 64); err == nil {
-					times[name] = time.Unix(unix, 0)
+			parts := strings.SplitN(line, "|", 3)
+			if len(parts) == 3 {
+				m := refMeta{Subject: parts[2]}
+				if unix, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+					m.Time = time.Unix(unix, 0)
 				}
+				meta[parts[0]] = m
 			}
 		}
 	}
@@ -148,7 +237,7 @@ func loadRepoState(dir string) (*RepoState, error) {
 	return &RepoState{
 		Root:     root,
 		Current:  current,
-		Branches: displayOrder(branches, trunk, times),
+		Branches: displayOrder(branches, trunk, meta),
 		Dirty:    dirty,
 	}, nil
 }

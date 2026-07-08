@@ -17,12 +17,15 @@ var (
 	selectedStyle = lipgloss.NewStyle().Background(lipgloss.Color("237"))
 	currentStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
 	dimStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("243"))
+	railStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 	restackStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 	submitStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("111"))
 	okStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
 	errStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
 	dirtyStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("179"))
 )
+
+const listTop = 2 // rows above the branch list: title + blank line
 
 type loadedMsg struct {
 	state *RepoState
@@ -34,6 +37,8 @@ type doneMsg struct {
 	out   string
 	err   error
 }
+
+type tickMsg struct{}
 
 type model struct {
 	state   *RepoState
@@ -58,8 +63,25 @@ func runCmd(label string, name string, args ...string) tea.Cmd {
 	}
 }
 
+func tick() tea.Cmd {
+	return tea.Tick(2*time.Second, func(time.Time) tea.Msg { return tickMsg{} })
+}
+
 func (m model) Init() tea.Cmd {
-	return loadCmd
+	return tea.Batch(loadCmd, tick())
+}
+
+func (m *model) checkout(i int) tea.Cmd {
+	if m.busy != "" || m.state == nil || i < 0 || i >= len(m.state.Branches) {
+		return nil
+	}
+	name := m.state.Branches[i].Name
+	if name == m.state.Current {
+		return nil
+	}
+	m.busy = "checkout " + name
+	// ponytail: git switch, not gt checkout — same result, ~400ms faster
+	return runCmd(m.busy, "git", "switch", name)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -67,10 +89,28 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 
+	case tickMsg:
+		if m.busy == "" {
+			return m, tea.Batch(tick(), loadCmd)
+		}
+		return m, tick()
+
 	case loadedMsg:
+		prev := ""
+		if m.state != nil && m.cursor < len(m.state.Branches) {
+			prev = m.state.Branches[m.cursor].Name
+		}
 		m.state, m.err = msg.state, msg.err
-		if m.state != nil && m.cursor >= len(m.state.Branches) {
-			m.cursor = len(m.state.Branches) - 1
+		if m.state != nil {
+			for i, b := range m.state.Branches {
+				if b.Name == prev {
+					m.cursor = i
+					break
+				}
+			}
+			if m.cursor >= len(m.state.Branches) {
+				m.cursor = max(len(m.state.Branches)-1, 0)
+			}
 		}
 
 	case doneMsg:
@@ -83,6 +123,29 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lastOut = ""
 		}
 		return m, loadCmd
+
+	case tea.MouseMsg:
+		if m.state == nil {
+			break
+		}
+		switch {
+		case msg.Button == tea.MouseButtonWheelUp:
+			if m.cursor > 0 {
+				m.cursor--
+			}
+		case msg.Button == tea.MouseButtonWheelDown:
+			if m.cursor < len(m.state.Branches)-1 {
+				m.cursor++
+			}
+		case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft:
+			start, end := m.window()
+			if i := start + msg.Y - listTop; i >= start && i < end {
+				if i == m.cursor {
+					return m, m.checkout(i) // second click on a row checks it out
+				}
+				m.cursor = i
+			}
+		}
 
 	case tea.KeyMsg:
 		switch msg.String() {
@@ -105,14 +168,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "R":
 			return m, loadCmd
 		case "enter":
-			if m.busy == "" && m.state != nil && len(m.state.Branches) > 0 {
-				name := m.state.Branches[m.cursor].Name
-				if name != m.state.Current {
-					m.busy = "checkout " + name
-					// ponytail: git switch, not gt checkout — same result, ~400ms faster
-					return m, runCmd(m.busy, "git", "switch", name)
-				}
-			}
+			return m, m.checkout(m.cursor)
 		case "s":
 			if m.busy == "" {
 				m.busy = "gt sync"
@@ -147,62 +203,12 @@ func relTime(t time.Time) string {
 	}
 }
 
-func (m model) View() string {
-	if m.err != nil {
-		return errStyle.Render("stax: "+m.err.Error()) + dimStyle.Render("\n\nq to quit\n")
-	}
-	if m.state == nil {
-		return dimStyle.Render("loading…\n")
-	}
-
+// bottomView renders everything pinned below the list: uncommitted changes,
+// error output, status line, and the key help.
+func (m model) bottomView() string {
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("STAX ▸ "+m.state.Root[strings.LastIndex(m.state.Root, "/")+1:]) + "\n\n")
-
-	nameW := 0
-	for _, br := range m.state.Branches {
-		if len(br.Name) > nameW {
-			nameW = len(br.Name)
-		}
-	}
-
-	rows := make([]string, len(m.state.Branches))
-	for i, br := range m.state.Branches {
-		bullet := "◯"
-		name := br.Name
-		if br.Name == m.state.Current {
-			bullet = currentStyle.Render("◉")
-			name = currentStyle.Render(fmt.Sprintf("%-*s", nameW, name))
-		} else {
-			name = fmt.Sprintf("%-*s", nameW, name)
-		}
-		marks := "  "
-		switch {
-		case br.NeedsRestack:
-			marks = restackStyle.Render("⟳ ")
-		case br.IsTrunk:
-		case br.NeedsSubmit:
-			marks = submitStyle.Render("⇡ ")
-		default:
-			marks = okStyle.Render("✓ ")
-		}
-		line := fmt.Sprintf("  %s %s  %s%s", bullet, name, marks, dimStyle.Render(fmt.Sprintf("%4s", relTime(br.Time))))
-		if i == m.cursor {
-			line = selectedStyle.Render(line)
-		}
-		rows[i] = line
-	}
-
-	// window the list around the cursor if the terminal is short
-	overhead := 7 + min(len(m.state.Dirty), 9)
-	if m.height > 0 && len(rows) > m.height-overhead {
-		avail := max(m.height-overhead, 3)
-		start := min(max(m.cursor-avail/2, 0), len(rows)-avail)
-		rows = rows[start : start+avail]
-	}
-	b.WriteString(strings.Join(rows, "\n") + "\n")
-
 	if n := len(m.state.Dirty); n > 0 {
-		b.WriteString("\n" + dirtyStyle.Render(fmt.Sprintf("  Uncommitted changes (%d)", n)) + "\n")
+		b.WriteString(dirtyStyle.Render(fmt.Sprintf("  Uncommitted changes (%d)", n)) + "\n")
 		show := min(n, 8)
 		for _, line := range m.state.Dirty[:show] {
 			b.WriteString(dimStyle.Render("    "+line) + "\n")
@@ -210,19 +216,130 @@ func (m model) View() string {
 		if n > show {
 			b.WriteString(dimStyle.Render(fmt.Sprintf("    … %d more", n-show)) + "\n")
 		}
+		b.WriteString("\n")
 	}
-
 	if m.lastOut != "" {
-		b.WriteString("\n" + errStyle.Render(tail(m.lastOut, 6)) + "\n")
+		b.WriteString(errStyle.Render(tail(m.lastOut, 6)) + "\n\n")
 	}
-
 	status := m.lastMsg
 	if m.busy != "" {
 		status = dimStyle.Render("⏳ " + m.busy + "…")
 	}
-	b.WriteString("\n" + status + "\n")
-	b.WriteString(dimStyle.Render("enter checkout · s sync · r restack · R reload · q quit") + "\n")
+	if status == "" {
+		status = " "
+	}
+	b.WriteString(status + "\n")
+	b.WriteString(dimStyle.Render("↕/click select · enter checkout · s sync+prune · r restack · R reload · q quit"))
 	return b.String()
+}
+
+// window returns the [start, end) slice of branches visible in the list area.
+func (m model) window() (int, int) {
+	n := len(m.state.Branches)
+	avail := m.height - listTop - lipgloss.Height(m.bottomView()) - 1
+	if avail < 3 {
+		avail = 3
+	}
+	if n <= avail {
+		return 0, n
+	}
+	start := min(max(m.cursor-avail/2, 0), n-avail)
+	return start, start + avail
+}
+
+// row renders one branch line: margin, rail gutter, subject, markers, time —
+// padded to the full terminal width.
+func (m model) row(i int) string {
+	br := m.state.Branches[i]
+	current := br.Name == m.state.Current
+
+	rail := []rune(br.Rail)
+	dotIdx := br.Col * 2
+	pre, post := string(rail[:dotIdx]), string(rail[dotIdx+1:])
+	dot := "○"
+	if current {
+		dot = "●"
+	}
+
+	subject := br.Subject
+	if br.IsTrunk || subject == "" {
+		subject = br.Name
+	}
+
+	margin := "  "
+	if current {
+		margin = "▸ "
+	}
+
+	marks := " "
+	switch {
+	case br.NeedsRestack:
+		marks = "⟳"
+	case br.IsTrunk:
+	case br.NeedsSubmit:
+		marks = "⇡"
+	default:
+		marks = "✓"
+	}
+	right := marks + "  " + fmt.Sprintf("%4s", relTime(br.Time)) + " "
+
+	// truncate the subject so the right side always fits
+	fixed := lipgloss.Width(margin+pre+dot+post+" ") + lipgloss.Width(right)
+	if avail := m.width - fixed; avail > 3 {
+		if r := []rune(subject); len(r) > avail {
+			subject = string(r[:avail-1]) + "…"
+		}
+	}
+
+	plain := margin + pre + dot + post + " " + subject
+	pad := max(m.width-lipgloss.Width(plain)-lipgloss.Width(right), 1)
+	line := plain + strings.Repeat(" ", pad) + right
+
+	if i == m.cursor {
+		return selectedStyle.Render(line)
+	}
+
+	markStyle := okStyle
+	switch {
+	case br.NeedsRestack:
+		markStyle = restackStyle
+	case br.NeedsSubmit:
+		markStyle = submitStyle
+	}
+	styledDot := railStyle.Render(dot)
+	if current {
+		styledDot = currentStyle.Render(dot)
+		margin = currentStyle.Render(margin)
+		subject = currentStyle.Render(subject)
+	}
+	return margin + railStyle.Render(pre) + styledDot + railStyle.Render(post) + " " + subject +
+		strings.Repeat(" ", pad) + markStyle.Render(marks) + "  " + dimStyle.Render(fmt.Sprintf("%4s", relTime(br.Time))) + " "
+}
+
+func (m model) View() string {
+	if m.err != nil {
+		return errStyle.Render("stax: "+m.err.Error()) + dimStyle.Render("\n\nq to quit")
+	}
+	if m.state == nil {
+		return dimStyle.Render("loading…")
+	}
+
+	repo := m.state.Root[strings.LastIndex(m.state.Root, "/")+1:]
+	header := titleStyle.Render("STAX ▸ " + repo)
+
+	start, end := m.window()
+	rows := make([]string, 0, end-start)
+	for i := start; i < end; i++ {
+		rows = append(rows, m.row(i))
+	}
+
+	top := header + "\n\n" + strings.Join(rows, "\n")
+	bottom := m.bottomView()
+	gap := m.height - lipgloss.Height(top) - lipgloss.Height(bottom) + 1
+	if gap < 1 {
+		gap = 1
+	}
+	return top + strings.Repeat("\n", gap) + bottom
 }
 
 func tail(s string, n int) string {
@@ -246,16 +363,20 @@ func main() {
 		for _, br := range state.Branches {
 			cur := " "
 			if br.Name == state.Current {
-				cur = "*"
+				cur = "▸"
 			}
-			fmt.Printf("%s %-40s depth=%d restack=%-5v submit=%-5v %s\n",
-				cur, br.Name, br.Depth, br.NeedsRestack, br.NeedsSubmit, relTime(br.Time))
+			subject := br.Subject
+			if br.IsTrunk || subject == "" {
+				subject = br.Name
+			}
+			fmt.Printf("%s %-10s %-60s restack=%-5v submit=%-5v %s\n",
+				cur, br.Rail, subject, br.NeedsRestack, br.NeedsSubmit, relTime(br.Time))
 		}
 		fmt.Printf("dirty files: %d\n", len(state.Dirty))
 		return
 	}
 
-	if _, err := tea.NewProgram(model{}, tea.WithAltScreen()).Run(); err != nil {
+	if _, err := tea.NewProgram(model{}, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "stax:", err)
 		os.Exit(1)
 	}
