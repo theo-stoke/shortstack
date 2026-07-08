@@ -1,7 +1,6 @@
 # shortstack
 
-A fast TUI for [Graphite](https://graphite.dev) stacks — the VS Code Graphite
-sidebar, in your terminal, without the lag.
+[Graphite](https://graphite.dev) stack management in your terminal.
 
 ## Why
 
