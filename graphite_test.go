@@ -34,7 +34,7 @@ func TestDisplayOrder(t *testing.T) {
 	rows := displayOrder(branches, trunk, map[string]refMeta{})
 
 	wantNames := []string{"leaf", "leaf2", "mid", "side", "main"}
-	wantRails := []string{"○   ", "│ ○ ", "○─╯ ", "○   ", "○   "}
+	wantRails := []string{"○     ", "│ ○   ", "○─╯   ", "│   ○ ", "○───╯ "}
 	if len(rows) != len(wantNames) {
 		t.Fatalf("got %d rows, want %d (orphan excluded)", len(rows), len(wantNames))
 	}
@@ -54,8 +54,11 @@ func TestDisplayOrder(t *testing.T) {
 	if mid.NeedsRestack || mid.NeedsSubmit {
 		t.Errorf("mid: restack=%v submit=%v, want both false", mid.NeedsRestack, mid.NeedsSubmit)
 	}
-	if side.Col != 0 {
-		t.Errorf("side.Col = %d, want 0 (trunk children share the trunk rail)", side.Col)
+	if side.Col != 2 {
+		t.Errorf("side.Col = %d, want 2 (sibling stack forks after mid's subtree)", side.Col)
+	}
+	if leaf.BaseRev != "stale" || leaf.TipRev != "ccc" {
+		t.Errorf("leaf revs = %q..%q, want stale..ccc", leaf.BaseRev, leaf.TipRev)
 	}
 	if rows[1].Col != 1 {
 		t.Errorf("leaf2.Col = %d, want 1 (mid-stack fork moves right)", rows[1].Col)

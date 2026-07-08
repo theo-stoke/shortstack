@@ -43,6 +43,8 @@ type Branch struct {
 	NeedsSubmit  bool // never submitted, or commits since last submit
 	Submitted    bool // submitted at least once
 	Time         time.Time
+	TipRev       string // this branch's recorded revision
+	BaseRev      string // recorded parent revision it's stacked on; "" for trunk
 }
 
 type RepoState struct {
@@ -119,9 +121,9 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 		return out
 	}
 
-	// column assignment: trunk's children all share the trunk rail (their
-	// dots sit on one line into trunk, like the sidebar); only genuine
-	// mid-stack forks move right, after the previous sibling's subtree width
+	// column assignment: first child continues the parent's column, each
+	// later sibling stack forks right after the previous sibling's subtree
+	// width — the fork/merge glyphs are what make it read as a tree
 	cols := map[string]int{}
 	laid := map[string]bool{} // guard against cycles in a corrupt cache
 	var layout func(name string, col int) int
@@ -133,10 +135,7 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 		cols[name] = col
 		w := 0
 		for _, ch := range valid(name) {
-			cw := layout(ch, col+w)
-			if name != trunk {
-				w += cw
-			}
+			w += layout(ch, col+w)
 		}
 		return max(w, 1)
 	}
@@ -208,8 +207,10 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 			Rail:    string(grid[i]), // uniform width: subjects align in a fixed column
 			IsTrunk: name == trunk,
 			Time:    meta[name].Time,
+			TipRev:  info.BranchRevision,
 		}
 		if !b.IsTrunk {
+			b.BaseRev = info.ParentBranchRevision
 			if parent, ok := branches[info.ParentBranchName]; ok {
 				b.NeedsRestack = info.ParentBranchRevision != parent.BranchRevision
 			}

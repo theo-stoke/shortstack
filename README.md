@@ -21,6 +21,9 @@ go build && ./stax     # run inside a gt-initialized repo
 |-----|--------|
 | `j` / `k` / wheel | move |
 | `enter` / click selected row | checkout branch (`git switch`) |
+| `tab` | focus the files panel (`j`/`k` to pick a file, `tab`/`esc` back) |
+| `v` | diff in your pager — the whole branch, or the picked file in the files panel |
+| `e` | open the picked file in `$EDITOR` (falls back to `code`) |
 | `o` / right-click | open the branch's PR in Graphite (resolves the number via `gh`) |
 | `y` | copy branch name to clipboard |
 | `d` | delete branch + metadata (`gt delete`, asks `y` to confirm; local-only, children restack onto parent) |
@@ -39,3 +42,7 @@ The view auto-refreshes every 2s, so changes made by `gt`/git elsewhere show up 
 - [ ] PR number / CI status via the Graphite API (needs auth token from `~/.graphite_user_config`)
 - [ ] Uncommitted changes as a collapsible file tree, inline row above trunk
 - [ ] Commit / amend / absorb from inside the TUI
+
+The selected branch's changed files (vs its recorded stack base) always show
+in a panel above the status bar; results are cached per revision so cursor
+movement stays instant.

@@ -26,7 +26,10 @@ var (
 	dirtyStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("179"))
 )
 
-const listTop = 2 // rows above the branch list: title + blank line
+const (
+	listTop  = 2  // rows above the branch list: title + blank line
+	maxFiles = 10 // files shown in the panel at once
+)
 
 type loadedMsg struct {
 	state *RepoState
@@ -39,18 +42,31 @@ type doneMsg struct {
 	err   error
 }
 
+type filesMsg struct {
+	key   string
+	lines []string
+}
+
 type tickMsg struct{}
 
+const (
+	focusBranches = iota
+	focusFiles
+)
+
 type model struct {
-	state   *RepoState
-	err     error
-	cursor  int
-	busy    string // label of in-flight command; "" when idle
-	confirm string // branch pending delete; "" when none
-	lastMsg string
-	lastOut string // output of last failed command
-	width   int
-	height  int
+	state      *RepoState
+	err        error
+	cursor     int
+	focus      int
+	fileCursor int
+	files      map[string][]string // "base..tip" -> git name-status lines
+	busy       string              // label of in-flight command; "" when idle
+	confirm    string              // branch pending delete; "" when none
+	lastMsg    string
+	lastOut    string // output of last failed command
+	width      int
+	height     int
 }
 
 func loadCmd() tea.Msg {
@@ -94,6 +110,19 @@ func copyCmd(name string) tea.Cmd {
 	}
 }
 
+func filesCmd(key string) tea.Cmd {
+	return func() tea.Msg {
+		out, _ := exec.Command("git", "diff", "--name-status", key).Output()
+		var lines []string
+		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if l != "" {
+				lines = append(lines, l)
+			}
+		}
+		return filesMsg{key, lines}
+	}
+}
+
 func tick() tea.Cmd {
 	return tea.Tick(2*time.Second, func(time.Time) tea.Msg { return tickMsg{} })
 }
@@ -107,6 +136,51 @@ func (m model) selected() *Branch {
 		return nil
 	}
 	return &m.state.Branches[m.cursor]
+}
+
+func (m model) filesKey() string {
+	b := m.selected()
+	if b == nil || b.IsTrunk || b.BaseRev == "" {
+		return ""
+	}
+	return b.BaseRev + ".." + b.TipRev
+}
+
+// selectedFiles returns the cached file list for the selected branch, or nil
+// if it hasn't loaded yet.
+func (m model) selectedFiles() []string {
+	if key := m.filesKey(); key != "" {
+		return m.files[key]
+	}
+	return nil
+}
+
+// ensureFiles fetches the selected branch's file list if it isn't cached.
+func (m model) ensureFiles() tea.Cmd {
+	key := m.filesKey()
+	if key == "" {
+		return nil
+	}
+	if _, ok := m.files[key]; ok {
+		return nil
+	}
+	return filesCmd(key)
+}
+
+func (m model) selectedFilePath() string {
+	files := m.selectedFiles()
+	if len(files) == 0 || m.fileCursor >= len(files) {
+		return ""
+	}
+	parts := strings.Split(files[m.fileCursor], "\t")
+	return parts[len(parts)-1] // last field also handles renames (R100\told\tnew)
+}
+
+func (m *model) setCursor(i int) {
+	if i != m.cursor {
+		m.cursor = i
+		m.fileCursor = 0
+	}
 }
 
 func (m *model) checkout(i int) tea.Cmd {
@@ -129,6 +203,36 @@ func (m *model) openPR() tea.Cmd {
 	}
 	m.busy = "open " + b.Name
 	return openCmd(m.state.PRBase, b.Name)
+}
+
+// diff hands the terminal to `git diff` so the user's own pager (delta, less)
+// renders it. file == "" diffs the whole branch.
+func (m model) diff(file string) tea.Cmd {
+	key := m.filesKey()
+	if key == "" {
+		return nil
+	}
+	args := []string{"diff", key}
+	if file != "" {
+		args = append(args, "--", file)
+	}
+	return tea.ExecProcess(exec.Command("git", args...), func(err error) tea.Msg {
+		return doneMsg{"diff", "", err}
+	})
+}
+
+func (m model) edit(file string) tea.Cmd {
+	if file == "" {
+		return nil
+	}
+	ed := os.Getenv("EDITOR")
+	if ed == "" {
+		ed = "code"
+	}
+	parts := append(strings.Fields(ed), file)
+	return tea.ExecProcess(exec.Command(parts[0], parts[1:]...), func(err error) tea.Msg {
+		return doneMsg{"edit " + file, "", err}
+	})
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -159,6 +263,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cursor = max(len(m.state.Branches)-1, 0)
 			}
 		}
+		return m, m.ensureFiles()
+
+	case filesMsg:
+		if m.files == nil {
+			m.files = map[string][]string{}
+		}
+		m.files[msg.key] = msg.lines
 
 	case doneMsg:
 		m.busy = ""
@@ -178,11 +289,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case msg.Button == tea.MouseButtonWheelUp:
 			if m.cursor > 0 {
-				m.cursor--
+				m.setCursor(m.cursor - 1)
+				return m, m.ensureFiles()
 			}
 		case msg.Button == tea.MouseButtonWheelDown:
 			if m.cursor < len(m.state.Branches)-1 {
-				m.cursor++
+				m.setCursor(m.cursor + 1)
+				return m, m.ensureFiles()
 			}
 		case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft:
 			start, end := m.window()
@@ -190,12 +303,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if i == m.cursor {
 					return m, m.checkout(i) // second click on a row checks it out
 				}
-				m.cursor = i
+				m.setCursor(i)
+				return m, m.ensureFiles()
 			}
 		case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight:
 			start, end := m.window()
 			if i := start + msg.Y - listTop; i >= start && i < end {
-				m.cursor = i
+				m.setCursor(i)
 				return m, m.openPR()
 			}
 		}
@@ -210,23 +324,57 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+
+		if m.focus == focusFiles {
+			files := m.selectedFiles()
+			switch msg.String() {
+			case "q", "ctrl+c":
+				return m, tea.Quit
+			case "j", "down":
+				if m.fileCursor < len(files)-1 {
+					m.fileCursor++
+				}
+			case "k", "up":
+				if m.fileCursor > 0 {
+					m.fileCursor--
+				}
+			case "enter", "v":
+				return m, m.diff(m.selectedFilePath())
+			case "e":
+				return m, m.edit(m.selectedFilePath())
+			case "tab", "esc":
+				m.focus = focusBranches
+			}
+			return m, nil
+		}
+
 		switch msg.String() {
 		case "q", "ctrl+c":
 			return m, tea.Quit
 		case "j", "down":
 			if m.state != nil && m.cursor < len(m.state.Branches)-1 {
-				m.cursor++
+				m.setCursor(m.cursor + 1)
+				return m, m.ensureFiles()
 			}
 		case "k", "up":
 			if m.cursor > 0 {
-				m.cursor--
+				m.setCursor(m.cursor - 1)
+				return m, m.ensureFiles()
 			}
 		case "g":
-			m.cursor = 0
+			m.setCursor(0)
+			return m, m.ensureFiles()
 		case "G":
 			if m.state != nil {
-				m.cursor = len(m.state.Branches) - 1
+				m.setCursor(len(m.state.Branches) - 1)
+				return m, m.ensureFiles()
 			}
+		case "tab":
+			if len(m.selectedFiles()) > 0 {
+				m.focus = focusFiles
+			}
+		case "v":
+			return m, m.diff("")
 		case "R":
 			return m, loadCmd
 		case "enter":
@@ -281,10 +429,79 @@ func relTime(t time.Time) string {
 	}
 }
 
-// bottomView renders everything pinned below the list: uncommitted changes,
-// error output, status line, and the key help.
+func statusColor(line string) lipgloss.Style {
+	switch line[0] {
+	case 'A':
+		return okStyle
+	case 'D':
+		return errStyle
+	case 'R', 'C':
+		return submitStyle
+	default:
+		return dirtyStyle // M and friends
+	}
+}
+
+// filesView renders the changed files of the selected branch.
+func (m model) filesView() string {
+	b := m.selected()
+	if b == nil || b.IsTrunk {
+		return ""
+	}
+	files := m.selectedFiles()
+	var s strings.Builder
+	s.WriteString(dimStyle.Render(fmt.Sprintf("  Files — %s (%d)", b.Name, len(files))) + "\n")
+	if len(files) == 0 {
+		s.WriteString(dimStyle.Render("    no changes") + "\n")
+		return s.String()
+	}
+	off := 0
+	if len(files) > maxFiles {
+		off = min(max(m.fileCursor-maxFiles/2, 0), len(files)-maxFiles)
+	}
+	for i := off; i < min(off+maxFiles, len(files)); i++ {
+		status, path, _ := strings.Cut(files[i], "\t")
+		line := fmt.Sprintf("    %-2s %s", status, path)
+		if m.focus == focusFiles && i == m.fileCursor {
+			pad := max(m.width-lipgloss.Width(line), 0)
+			s.WriteString(selectedStyle.Render(line+strings.Repeat(" ", pad)) + "\n")
+		} else {
+			s.WriteString(statusColor(files[i]).Render(line) + "\n")
+		}
+	}
+	if len(files) > maxFiles {
+		s.WriteString(dimStyle.Render(fmt.Sprintf("    … %d more", len(files)-maxFiles)) + "\n")
+	}
+	return s.String()
+}
+
+// wrapHelp joins help items with separators, wrapping to the terminal width.
+func wrapHelp(items []string, width int) string {
+	var lines []string
+	cur := ""
+	for _, it := range items {
+		next := it
+		if cur != "" {
+			next = cur + " · " + it
+		}
+		if width > 0 && lipgloss.Width(next) > width && cur != "" {
+			lines = append(lines, cur)
+			cur = it
+		} else {
+			cur = next
+		}
+	}
+	lines = append(lines, cur)
+	return dimStyle.Render(strings.Join(lines, "\n"))
+}
+
+// bottomView renders everything pinned below the list: files of the selected
+// branch, uncommitted changes, error output, status line, and the key help.
 func (m model) bottomView() string {
 	var b strings.Builder
+	if fv := m.filesView(); fv != "" {
+		b.WriteString(fv + "\n")
+	}
 	if n := len(m.state.Dirty); n > 0 {
 		b.WriteString(dirtyStyle.Render(fmt.Sprintf("  Uncommitted changes (%d)", n)) + "\n")
 		show := min(n, 8)
@@ -310,7 +527,14 @@ func (m model) bottomView() string {
 		status = " "
 	}
 	b.WriteString(status + "\n")
-	b.WriteString(dimStyle.Render("enter checkout · o open PR · y copy · d delete · s sync+prune · S submit · r restack · q quit"))
+	if m.focus == focusFiles {
+		b.WriteString(wrapHelp([]string{"j/k file", "enter/v diff", "e edit", "tab/esc back", "q quit"}, m.width))
+	} else {
+		b.WriteString(wrapHelp([]string{
+			"enter checkout", "tab files", "v diff", "o open PR", "y copy", "d delete",
+			"s sync+prune", "S submit", "r restack", "R reload", "q quit",
+		}, m.width))
+	}
 	return b.String()
 }
 
@@ -376,7 +600,7 @@ func (m model) row(i int) string {
 	plain := margin + pre + dot + post + " " + subject
 	pad := max(m.width-lipgloss.Width(plain)-lipgloss.Width(right), 1)
 
-	if i == m.cursor {
+	if m.focus == focusBranches && i == m.cursor {
 		return selectedStyle.Render(plain + strings.Repeat(" ", pad) + right)
 	}
 
