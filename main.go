@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,9 +43,16 @@ type doneMsg struct {
 	err   error
 }
 
+type fileChange struct {
+	Status string // A/M/D/R…
+	Path   string
+	Add    int // -1 for binary files
+	Del    int
+}
+
 type filesMsg struct {
 	key   string
-	lines []string
+	files []fileChange
 }
 
 type tickMsg struct{}
@@ -60,9 +68,9 @@ type model struct {
 	cursor     int
 	focus      int
 	fileCursor int
-	files      map[string][]string // "base..tip" -> git name-status lines
-	busy       string              // label of in-flight command; "" when idle
-	confirm    string              // branch pending delete; "" when none
+	files      map[string][]fileChange // "base..tip" -> changed files
+	busy       string                  // label of in-flight command; "" when idle
+	confirm    string                  // branch pending delete; "" when none
 	lastMsg    string
 	lastOut    string // output of last failed command
 	width      int
@@ -110,16 +118,39 @@ func copyCmd(name string) tea.Cmd {
 	}
 }
 
+// filesCmd fetches name-status (for A/M/D letters) and numstat (for +/-
+// counts) and merges them by path.
 func filesCmd(key string) tea.Cmd {
 	return func() tea.Msg {
-		out, _ := exec.Command("git", "diff", "--name-status", key).Output()
-		var lines []string
-		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if l != "" {
-				lines = append(lines, l)
+		status := map[string]string{}
+		if out, err := exec.Command("git", "diff", "--name-status", key).Output(); err == nil {
+			for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+				parts := strings.Split(l, "\t")
+				if len(parts) >= 2 {
+					status[parts[len(parts)-1]] = parts[0][:1]
+				}
 			}
 		}
-		return filesMsg{key, lines}
+		var files []fileChange
+		out, _ := exec.Command("git", "diff", "--numstat", key).Output()
+		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			parts := strings.Split(l, "\t")
+			if len(parts) != 3 {
+				continue
+			}
+			// ponytail: rename paths ("a => b") won't match name-status or
+			// diff by path — shown fine, per-file actions degrade gracefully
+			f := fileChange{Path: parts[2], Status: status[parts[2]], Add: -1, Del: -1}
+			if f.Status == "" {
+				f.Status = "M"
+			}
+			if parts[0] != "-" {
+				f.Add, _ = strconv.Atoi(parts[0])
+				f.Del, _ = strconv.Atoi(parts[1])
+			}
+			files = append(files, f)
+		}
+		return filesMsg{key, files}
 	}
 }
 
@@ -148,7 +179,7 @@ func (m model) filesKey() string {
 
 // selectedFiles returns the cached file list for the selected branch, or nil
 // if it hasn't loaded yet.
-func (m model) selectedFiles() []string {
+func (m model) selectedFiles() []fileChange {
 	if key := m.filesKey(); key != "" {
 		return m.files[key]
 	}
@@ -172,8 +203,7 @@ func (m model) selectedFilePath() string {
 	if len(files) == 0 || m.fileCursor >= len(files) {
 		return ""
 	}
-	parts := strings.Split(files[m.fileCursor], "\t")
-	return parts[len(parts)-1] // last field also handles renames (R100\told\tnew)
+	return files[m.fileCursor].Path
 }
 
 func (m *model) setCursor(i int) {
@@ -267,9 +297,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case filesMsg:
 		if m.files == nil {
-			m.files = map[string][]string{}
+			m.files = map[string][]fileChange{}
 		}
-		m.files[msg.key] = msg.lines
+		m.files[msg.key] = msg.files
 
 	case doneMsg:
 		m.busy = ""
@@ -429,50 +459,67 @@ func relTime(t time.Time) string {
 	}
 }
 
-func statusColor(line string) lipgloss.Style {
-	switch line[0] {
-	case 'A':
+func statusColor(status string) lipgloss.Style {
+	switch status {
+	case "A":
 		return okStyle
-	case 'D':
+	case "D":
 		return errStyle
-	case 'R', 'C':
+	case "R", "C":
 		return submitStyle
 	default:
 		return dirtyStyle // M and friends
 	}
 }
 
-// filesView renders the changed files of the selected branch.
+var panelStyle = lipgloss.NewStyle().
+	Border(lipgloss.RoundedBorder()).
+	BorderForeground(lipgloss.Color("240")).
+	Padding(0, 1)
+
+// filesView renders the changed files of the selected branch in a border box.
 func (m model) filesView() string {
 	b := m.selected()
 	if b == nil || b.IsTrunk {
 		return ""
 	}
 	files := m.selectedFiles()
+	inner := m.width - 4 // border + padding
 	var s strings.Builder
-	s.WriteString(dimStyle.Render(fmt.Sprintf("  Files — %s (%d)", b.Name, len(files))) + "\n")
+	s.WriteString(dimStyle.Render(fmt.Sprintf("Files — %s (%d)", b.Name, len(files))))
 	if len(files) == 0 {
-		s.WriteString(dimStyle.Render("    no changes") + "\n")
-		return s.String()
+		s.WriteString("\n" + dimStyle.Render("no changes"))
 	}
 	off := 0
 	if len(files) > maxFiles {
 		off = min(max(m.fileCursor-maxFiles/2, 0), len(files)-maxFiles)
 	}
 	for i := off; i < min(off+maxFiles, len(files)); i++ {
-		status, path, _ := strings.Cut(files[i], "\t")
-		line := fmt.Sprintf("    %-2s %s", status, path)
+		f := files[i]
+		countsPlain := "bin"
+		counts := dimStyle.Render(countsPlain)
+		if f.Add >= 0 {
+			countsPlain = fmt.Sprintf("+%d −%d", f.Add, f.Del)
+			counts = okStyle.Render(fmt.Sprintf("+%d", f.Add)) + " " + errStyle.Render(fmt.Sprintf("−%d", f.Del))
+		}
+		path := f.Path
+		if maxPath := inner - 3 - lipgloss.Width(countsPlain) - 1; maxPath > 3 {
+			if r := []rune(path); len(r) > maxPath {
+				path = "…" + string(r[len(r)-maxPath+1:]) // keep the filename end
+			}
+		}
+		left := fmt.Sprintf("%-2s %s", f.Status, path)
+		pad := max(inner-lipgloss.Width(left)-lipgloss.Width(countsPlain), 1)
 		if m.focus == focusFiles && i == m.fileCursor {
-			pad := max(m.width-lipgloss.Width(line), 0)
-			s.WriteString(selectedStyle.Render(line+strings.Repeat(" ", pad)) + "\n")
+			s.WriteString("\n" + selectedStyle.Render(left+strings.Repeat(" ", pad)+countsPlain))
 		} else {
-			s.WriteString(statusColor(files[i]).Render(line) + "\n")
+			s.WriteString("\n" + statusColor(f.Status).Render(left) + strings.Repeat(" ", pad) + counts)
 		}
 	}
 	if len(files) > maxFiles {
-		s.WriteString(dimStyle.Render(fmt.Sprintf("    … %d more", len(files)-maxFiles)) + "\n")
+		s.WriteString("\n" + dimStyle.Render(fmt.Sprintf("… %d more", len(files)-maxFiles)))
 	}
-	return s.String()
+	return panelStyle.Width(max(m.width-2, 20)).Render(s.String())
 }
 
 // wrapHelp joins help items with separators, wrapping to the terminal width.

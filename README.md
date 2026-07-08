@@ -10,11 +10,13 @@ graphite-tui is built on Ink (React in the terminal) and shells out to `gt`
 Graphite's metadata straight from `.git/.graphite_cache_persist` — rendering
 never spawns a process. `gt` only runs for mutations (sync, restack).
 
-## Usage
+## Install & usage
 
 ```sh
-go build && ./stax     # run inside a gt-initialized repo
-./stax --dump          # print stack state without the TUI
+go install .           # from this repo → ~/go/bin/stax (make sure it's on PATH)
+
+stax                   # run inside any gt-initialized repo
+stax --dump            # print stack state without the TUI
 ```
 
 | Key | Action |
