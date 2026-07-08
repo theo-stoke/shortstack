@@ -305,15 +305,37 @@ func loadRepoState(dir string) (*RepoState, error) {
 
 	list := displayOrder(branches, trunk, meta)
 	if len(dirty) > 0 {
-		// inline "Uncommitted changes" row above trunk, like the sidebar;
-		// Name == "" marks it as a pseudo-branch
-		pad := strings.Repeat(" ", len([]rune(list[len(list)-1].Rail))-1)
-		trunkRow := list[len(list)-1]
-		list = append(list[:len(list)-1], Branch{
+		// the working tree sits on top of the checked-out branch, so the
+		// "Uncommitted changes" row (Name == "", marking it as a pseudo-
+		// branch) renders directly above it, on its rail column; falls back
+		// to above trunk when the current branch isn't in the tree
+		at := len(list) - 1
+		for i, b := range list {
+			if b.Name == current {
+				at = i
+				break
+			}
+		}
+		cur := list[at]
+		// start from the connector row above the current branch so other
+		// columns' pass-through rails stay unbroken
+		tmpl := strings.Repeat(" ", len([]rune(cur.Rail)))
+		if at > 0 && list[at-1].RailBelow != "" {
+			tmpl = list[at-1].RailBelow
+		}
+		rail := []rune(tmpl)
+		rail[cur.Col*2] = '○'
+		below := []rune(tmpl)
+		if below[cur.Col*2] == ' ' {
+			below[cur.Col*2] = '│'
+		}
+		pseudo := Branch{
 			Subject:   fmt.Sprintf("Uncommitted changes (%d)", len(dirty)),
-			Rail:      "○" + pad,
-			RailBelow: "│" + pad,
-		}, trunkRow)
+			Col:       cur.Col,
+			Rail:      string(rail),
+			RailBelow: string(below),
+		}
+		list = append(list[:at], append([]Branch{pseudo}, list[at:]...)...)
 	}
 
 	return &RepoState{
