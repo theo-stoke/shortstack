@@ -62,6 +62,8 @@ type filesMsg struct {
 
 type prInfo struct {
 	Number int
+	Title  string
+	Draft  bool
 	CI     string // "pass" | "fail" | "pending" | ""
 }
 
@@ -69,6 +71,9 @@ type prsMsg map[string]prInfo
 
 type tickMsg struct{}
 type prTickMsg struct{}
+type spinMsg struct{}
+
+var spinFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 const (
 	focusBranches = iota
@@ -85,11 +90,21 @@ type model struct {
 	collapsed  map[string]bool         // file-panel directories folded shut
 	prs        map[string]prInfo       // branch name -> PR number + CI state
 	busy       string                  // label of in-flight command; "" when idle
-	confirm    string                  // branch pending delete; "" when none
+	busyStart  time.Time
+	spin       int
+	showHelp   bool
+	confirm    string // branch pending delete; "" when none
 	lastMsg    string
 	lastOut    string // output of last failed command
 	width      int
 	height     int
+}
+
+// start marks an async command as running and kicks off the spinner.
+func (m *model) start(label string, name string, args ...string) tea.Cmd {
+	m.busy = label
+	m.busyStart = time.Now()
+	return tea.Batch(runCmd(label, name, args...), spinTick())
 }
 
 func loadCmd() tea.Msg {
@@ -118,12 +133,14 @@ func execCmd(label string, name string, args ...string) tea.Cmd {
 func prCmd() tea.Cmd {
 	return func() tea.Msg {
 		out, err := exec.Command("gh", "pr", "list",
-			"--json", "number,headRefName,statusCheckRollup", "--limit", "200").Output()
+			"--json", "number,title,isDraft,headRefName,statusCheckRollup", "--limit", "200").Output()
 		if err != nil {
 			return prsMsg(nil)
 		}
 		var raw []struct {
 			Number            int    `json:"number"`
+			Title             string `json:"title"`
+			IsDraft           bool   `json:"isDraft"`
 			HeadRefName       string `json:"headRefName"`
 			StatusCheckRollup []struct {
 				Status     string `json:"status"`     // CheckRun: COMPLETED, IN_PROGRESS…
@@ -158,7 +175,7 @@ func prCmd() tea.Cmd {
 					}
 				}
 			}
-			prs[p.HeadRefName] = prInfo{p.Number, ci}
+			prs[p.HeadRefName] = prInfo{p.Number, p.Title, p.IsDraft, ci}
 		}
 		return prs
 	}
@@ -233,6 +250,10 @@ func tick() tea.Cmd {
 
 func prTick() tea.Cmd {
 	return tea.Tick(60*time.Second, func(time.Time) tea.Msg { return prTickMsg{} })
+}
+
+func spinTick() tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return spinMsg{} })
 }
 
 func (m model) Init() tea.Cmd {
@@ -334,9 +355,8 @@ func (m *model) checkout(i int) tea.Cmd {
 	if name == "" || name == m.state.Current {
 		return nil
 	}
-	m.busy = "checkout " + name
 	// ponytail: git switch, not gt checkout — same result, ~400ms faster
-	return runCmd(m.busy, "git", "switch", name)
+	return m.start("checkout "+name, "git", "switch", name)
 }
 
 func (m *model) openPR() tea.Cmd {
@@ -349,6 +369,7 @@ func (m *model) openPR() tea.Cmd {
 		return runCmd("open "+url, "open", url)
 	}
 	m.busy = "open " + b.Name
+	m.busyStart = time.Now()
 	name, prBase := b.Name, m.state.PRBase
 	return func() tea.Msg { // fallback: resolve the number via gh pr view
 		label := "open " + name
@@ -440,6 +461,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case prTickMsg:
 		return m, tea.Batch(prTick(), prCmd())
 
+	case spinMsg:
+		if m.busy != "" {
+			m.spin++
+			return m, spinTick()
+		}
+
 	case prsMsg:
 		if msg != nil {
 			m.prs = msg
@@ -498,7 +525,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft:
 			start, end := m.window()
-			if i := start + (msg.Y-listTop)/2; i >= start && i < end && msg.Y >= listTop {
+			top := m.listTopWithHint()
+			if i := start + (msg.Y-top)/2; i >= start && i < end && msg.Y >= top {
 				if i == m.cursor {
 					return m, m.checkout(i) // second click on a row checks it out
 				}
@@ -507,19 +535,30 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight:
 			start, end := m.window()
-			if i := start + (msg.Y-listTop)/2; i >= start && i < end && msg.Y >= listTop {
+			top := m.listTopWithHint()
+			if i := start + (msg.Y-top)/2; i >= start && i < end && msg.Y >= top {
 				m.setCursor(i)
 				return m, m.openPR()
 			}
 		}
 
 	case tea.KeyMsg:
+		if m.showHelp { // any key closes the help overlay
+			if msg.String() == "q" || msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
+			m.showHelp = false
+			return m, nil
+		}
+		if msg.String() == "?" {
+			m.showHelp = true
+			return m, nil
+		}
 		if m.confirm != "" { // pending delete confirmation
 			name := m.confirm
 			m.confirm = ""
 			if msg.String() == "y" {
-				m.busy = "delete " + name
-				return m, runCmd(m.busy, "gt", "delete", "-f", "--no-interactive", name)
+				return m, m.start("delete "+name, "gt", "delete", "-f", "--no-interactive", name)
 			}
 			return m, nil
 		}
@@ -607,6 +646,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if b := m.selected(); b != nil && !b.IsTrunk && b.Name != "" && m.busy == "" {
 				m.confirm = b.Name
 			}
+		case "n": // new branch stacked on the current one (stages all)
+			if m.busy == "" {
+				return m, execCmd("create", "gt", "create", "-a")
+			}
 		case "c": // new commit on the current branch (stages all), restacks upstack
 			if m.busy == "" {
 				return m, execCmd("commit", "gt", "modify", "-c", "-a")
@@ -619,23 +662,32 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.busy == "" {
 				return m, execCmd("absorb", "gt", "absorb", "-a")
 			}
+		case "u": // undo the most recent gt mutation
+			if m.busy == "" {
+				return m, execCmd("undo", "gt", "undo")
+			}
+		case "C": // continue a conflict-halted gt command
+			if m.busy == "" && m.state != nil && m.state.Conflict {
+				return m, execCmd("continue", "gt", "continue")
+			}
+		case "X": // abort a conflict-halted gt command
+			if m.busy == "" && m.state != nil && m.state.Conflict {
+				return m, execCmd("abort", "gt", "abort")
+			}
 		case "s":
 			if m.busy == "" {
-				m.busy = "gt sync"
 				// -f: delete merged/closed branches without prompting (prompts
 				// are suppressed by --no-interactive, so without -f they'd survive)
-				return m, runCmd(m.busy, "gt", "sync", "--no-interactive", "-f")
+				return m, m.start("gt sync", "gt", "sync", "--no-interactive", "-f")
 			}
 		case "S":
 			if m.busy == "" {
-				m.busy = "gt submit"
 				// --no-edit: new PRs get their commit message as title/body
-				return m, runCmd(m.busy, "gt", "submit", "--stack", "--no-interactive", "--no-edit")
+				return m, m.start("gt submit", "gt", "submit", "--stack", "--no-interactive", "--no-edit")
 			}
 		case "r":
 			if m.busy == "" {
-				m.busy = "gt restack"
-				return m, runCmd(m.busy, "gt", "restack", "--no-interactive")
+				return m, m.start("gt restack", "gt", "restack", "--no-interactive")
 			}
 		}
 	}
@@ -785,12 +837,17 @@ func (m model) bottomView() string {
 	if fv := m.filesView(); fv != "" {
 		b.WriteString(fv + "\n")
 	}
+	if m.state.Conflict {
+		b.WriteString(errStyle.Bold(true).Render("⚠ rebase conflict — fix the files, then") + " " +
+			helpKey("C", "continue") + dimStyle.Render(" · ") + helpKey("X", "abort") + "\n")
+	}
 	if m.lastOut != "" {
 		b.WriteString(errStyle.Render(tail(m.lastOut, 6)) + "\n\n")
 	}
 	status := m.lastMsg
 	if m.busy != "" {
-		status = dimStyle.Render("⏳ " + m.busy + "…")
+		status = dimStyle.Render(fmt.Sprintf("%s %s… %ds",
+			spinFrames[m.spin%len(spinFrames)], m.busy, int(time.Since(m.busyStart).Seconds())))
 	}
 	if m.confirm != "" {
 		status = restackStyle.Render("delete " + m.confirm + "? (y to confirm, any other key to cancel)")
@@ -806,11 +863,9 @@ func (m model) bottomView() string {
 		}, m.width))
 	} else {
 		b.WriteString(wrapHelp([]string{
-			helpKey("enter", "checkout"), helpKey("tab", "files"), helpKey("v", "diff"),
-			helpKey("o", "open PR"), helpKey("y", "copy"), helpKey("c", "commit"),
-			helpKey("a", "amend"), helpKey("A", "absorb"), helpKey("d", "delete"),
-			helpKey("s", "sync+prune"), helpKey("S", "submit"), helpKey("r", "restack"),
-			helpKey("R", "reload"), helpKey("q", "quit"),
+			helpKey("?", "help"), helpKey("enter", "checkout"), helpKey("tab", "files"),
+			helpKey("v", "diff"), helpKey("n", "new"), helpKey("s", "sync"),
+			helpKey("S", "submit"), helpKey("q", "quit"),
 		}, m.width))
 	}
 	return b.String()
@@ -821,6 +876,9 @@ func (m model) bottomView() string {
 func (m model) window() (int, int) {
 	n := len(m.state.Branches)
 	avail := (m.height - listTop - lipgloss.Height(m.bottomView()) - 1) / 2
+	if n > avail {
+		avail-- // reserve a line for the ↑/↓ scroll hints
+	}
 	if avail < 3 {
 		avail = 3
 	}
@@ -829,6 +887,54 @@ func (m model) window() (int, int) {
 	}
 	start := min(max(m.cursor-avail/2, 0), n-avail)
 	return start, start + avail
+}
+
+// listTopWithHint is where branch rows start on screen: one lower when the
+// "↑ n more" hint line is shown.
+func (m model) listTopWithHint() int {
+	if start, _ := m.window(); start > 0 {
+		return listTop + 1
+	}
+	return listTop
+}
+
+func (m model) helpView() string {
+	h := func(k, l string) string {
+		return "  " + keyStyle.Render(fmt.Sprintf("%-16s", k)) + labelStyle.Render(l)
+	}
+	lines := []string{
+		boldStyle.Render("Stack"),
+		h("j/k · wheel", "move"),
+		h("enter · click", "checkout"),
+		h("tab", "files panel"),
+		h("v", "diff branch"),
+		h("o · right-click", "open PR in Graphite"),
+		h("y", "copy branch name"),
+		"",
+		boldStyle.Render("Change"),
+		h("n", "new stacked branch (gt create -a)"),
+		h("c", "commit onto current branch (gt modify -c -a)"),
+		h("a", "amend current branch (gt modify -a)"),
+		h("A", "absorb into downstack commits (gt absorb -a)"),
+		h("d", "delete branch (asks to confirm)"),
+		h("u", "undo the last gt operation"),
+		h("s", "sync + prune merged"),
+		h("S", "submit stack"),
+		h("r", "restack"),
+		h("C / X", "continue / abort a conflicted rebase"),
+		"",
+		boldStyle.Render("Files panel"),
+		h("enter · v", "diff file"),
+		h("space", "fold directory"),
+		h("e", "open in $EDITOR"),
+		"",
+		boldStyle.Render("Legend"),
+		labelStyle.Render("  ● current · ◌ uncommitted · ⟳ needs restack · ⇡ needs submit · ✓ clean"),
+		labelStyle.Render("  CI dot: green pass · red fail · yellow running · yellow #123 = draft PR"),
+		"",
+		dimStyle.Render("  R reload · any key closes help · q quits"),
+	}
+	return panelStyle.Width(max(m.width-2, 40)).Render(strings.Join(lines, "\n"))
 }
 
 // row renders one branch line: margin, rail gutter, subject, then markers,
@@ -854,6 +960,10 @@ func (m model) row(i int) string {
 	if br.IsTrunk || subject == "" {
 		subject = br.Name
 	}
+	pi, hasPR := m.prs[br.Name]
+	if hasPR && !br.IsTrunk && !pseudo && pi.Title != "" {
+		subject = pi.Title // the sidebar shows PR titles once submitted
+	}
 
 	margin := "  "
 	if current {
@@ -873,8 +983,12 @@ func (m model) row(i int) string {
 
 	ci, ciStyled := " ", " "
 	pr := "      " // 6 cells, width of "#12345"
-	if pi, ok := m.prs[br.Name]; ok && !br.IsTrunk && !pseudo {
+	prStyle := dimStyle
+	if hasPR && !br.IsTrunk && !pseudo {
 		pr = fmt.Sprintf("#%-5d", pi.Number)
+		if pi.Draft {
+			prStyle = dirtyStyle // yellow number = draft PR
+		}
 		switch pi.CI {
 		case "pass":
 			ci, ciStyled = "●", okStyle.Render("●")
@@ -921,7 +1035,7 @@ func (m model) row(i int) string {
 	}
 	return margin + railStyle.Render(pre) + styledDot + railStyle.Render(post) + " " + subject +
 		strings.Repeat(" ", pad) + markStyle.Render(marks) + " " + ciStyled + " " +
-		dimStyle.Render(pr) + " " + dimStyle.Render(when) + " "
+		prStyle.Render(pr) + " " + dimStyle.Render(when) + " "
 }
 
 func (m model) View() string {
@@ -935,13 +1049,27 @@ func (m model) View() string {
 	repo := m.state.Root[strings.LastIndex(m.state.Root, "/")+1:]
 	header := titleStyle.Render("SHORTSTACK ▸ " + repo)
 
+	if m.showHelp {
+		return header + "\n\n" + m.helpView()
+	}
+
 	start, end := m.window()
-	rows := make([]string, 0, 2*(end-start))
+	n := len(m.state.Branches)
+	rows := make([]string, 0, 2*(end-start)+2)
+	if start > 0 {
+		rows = append(rows, dimStyle.Render(fmt.Sprintf("    ↑ %d more", start)))
+	}
 	for i := start; i < end; i++ {
 		rows = append(rows, m.row(i))
 		if i < end-1 && m.state.Branches[i].RailBelow != "" {
 			rows = append(rows, "  "+railStyle.Render(m.state.Branches[i].RailBelow))
 		}
+	}
+	if end < n {
+		rows = append(rows, dimStyle.Render(fmt.Sprintf("    ↓ %d more", n-end)))
+	}
+	if n == 1 { // just trunk: nothing stacked yet
+		rows = append(rows, "", dimStyle.Render("    no stacked branches — press n to create one"))
 	}
 
 	top := header + "\n\n" + strings.Join(rows, "\n")

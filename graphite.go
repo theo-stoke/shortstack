@@ -51,6 +51,7 @@ type RepoState struct {
 	Root     string
 	Current  string
 	PRBase   string // Graphite PR URL prefix; "" when there is no github remote
+	Conflict bool   // a rebase is paused mid-conflict (gt continue / gt abort)
 	Branches []Branch
 	Dirty    []string // git status --porcelain lines
 }
@@ -256,13 +257,25 @@ func git(dir string, args ...string) (string, error) {
 }
 
 func loadRepoState(dir string) (*RepoState, error) {
-	paths, err := git(dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
+	paths, err := git(dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--git-dir")
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository")
 	}
-	root, gitDir, _ := strings.Cut(paths, "\n")
+	lines := strings.SplitN(paths, "\n", 3)
+	if len(lines) < 3 {
+		return nil, fmt.Errorf("unexpected git rev-parse output")
+	}
+	root, commonDir, gitDir := lines[0], lines[1], lines[2]
 
-	data, err := os.ReadFile(filepath.Join(gitDir, ".graphite_cache_persist"))
+	// rebase state lives in the worktree's own git dir, not the common one
+	conflict := false
+	for _, d := range []string{"rebase-merge", "rebase-apply"} {
+		if _, err := os.Stat(filepath.Join(gitDir, d)); err == nil {
+			conflict = true
+		}
+	}
+
+	data, err := os.ReadFile(filepath.Join(commonDir, ".graphite_cache_persist"))
 	if err != nil {
 		return nil, fmt.Errorf("not a graphite repo (missing .graphite_cache_persist — run `gt init`)")
 	}
@@ -342,6 +355,7 @@ func loadRepoState(dir string) (*RepoState, error) {
 		Root:     root,
 		Current:  current,
 		PRBase:   prBase,
+		Conflict: conflict,
 		Branches: list,
 		Dirty:    dirty,
 	}, nil

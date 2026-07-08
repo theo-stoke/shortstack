@@ -37,19 +37,28 @@ config files, no daemon.
 
 | Key | Action |
 |-----|--------|
+| `?` | help overlay with every key |
 | `j` / `k` / wheel | move |
 | `enter` / click selected row | checkout branch (`git switch`) |
-| `tab` | focus the files panel (`j`/`k` to pick a file, `tab`/`esc` back) |
-| `v` | diff in your pager — the whole branch, or the picked file in the files panel |
+| `tab` | focus the files panel (`j`/`k` pick, `space` folds a directory, `tab`/`esc` back) |
+| `v` | diff in delta/your pager — the whole branch, or the picked file |
 | `e` | open the picked file in `$EDITOR` (falls back to `code`) |
-| `o` / right-click | open the branch's PR in Graphite (resolves the number via `gh`) |
+| `o` / right-click | open the branch's PR in Graphite |
 | `y` | copy branch name to clipboard |
-| `d` | delete branch + metadata (`gt delete`, asks `y` to confirm; local-only, children restack onto parent) |
+| `n` | new branch stacked on current (`gt create -a`) |
+| `c` / `a` / `A` | commit / amend / absorb (`gt modify -c -a`, `gt modify -a`, `gt absorb -a`) |
+| `u` | undo the last gt operation (`gt undo`) |
+| `d` | delete branch + metadata (`gt delete`, asks `y` to confirm) |
 | `s` | `gt sync -f` (prunes merged/closed branches) |
-| `S` | `gt submit --stack` (creates/updates PRs for the whole stack, commit messages as titles) |
+| `S` | `gt submit --stack` |
 | `r` | `gt restack` |
+| `C` / `X` | continue / abort a conflict-halted gt command (banner appears mid-rebase) |
 | `R` | reload |
 | `q` | quit |
+
+Rows show the PR title once one exists (commit subject before that), plus a CI
+dot (green pass / red fail / yellow running) and the PR number — yellow number
+means draft.
 
 Rows show the tip commit subject on a tree rail, like the sidebar. Markers:
 `●`/`▸` current branch · `⟳` needs restack · `⇡` needs submit · `✓` submitted & clean.
