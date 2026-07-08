@@ -53,12 +53,12 @@ Rows show the tip commit subject on a tree rail, like the sidebar. Markers:
 `●`/`▸` current branch · `⟳` needs restack · `⇡` needs submit · `✓` submitted & clean.
 The view auto-refreshes every 2s, so changes made by `gt`/git elsewhere show up live.
 
-## Roadmap (ripping the rest of the sidebar)
+## Done ripping the sidebar
 
-- [ ] PR number / CI status via the Graphite API (needs auth token from `~/.graphite_user_config`)
-- [ ] Uncommitted changes as a collapsible file tree, inline row above trunk
-- [ ] Commit / amend / absorb from inside the TUI
+- [x] PR number + CI status on every row (via `gh pr list`, one cached call, refreshed every 60s)
+- [x] Uncommitted changes as an inline row above trunk, with a collapsible file tree (`space` folds a directory)
+- [x] Commit (`c`) / amend (`a`) / absorb (`A`) from inside the TUI — `gt modify -c -a`, `gt modify -a`, `gt absorb -a`, run interactively
 
-The selected branch's changed files (vs its recorded stack base) always show
-in a panel above the status bar; results are cached per revision so cursor
-movement stays instant.
+The selected row's changed files (vs its recorded stack base, or the working
+tree for the uncommitted row) always show in a panel above the status bar;
+results are cached per revision so cursor movement stays instant.
