@@ -19,6 +19,8 @@ var (
 	currentStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
 	boldStyle     = lipgloss.NewStyle().Bold(true)
 	dimStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("243"))
+	keyStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("252"))
+	labelStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
 	railStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 	restackStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 	submitStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("111"))
@@ -524,12 +526,13 @@ func (m model) filesView() string {
 
 // wrapHelp joins help items with separators, wrapping to the terminal width.
 func wrapHelp(items []string, width int) string {
+	sep := dimStyle.Render("  ·  ")
 	var lines []string
 	cur := ""
 	for _, it := range items {
 		next := it
 		if cur != "" {
-			next = cur + " · " + it
+			next = cur + sep + it
 		}
 		if width > 0 && lipgloss.Width(next) > width && cur != "" {
 			lines = append(lines, cur)
@@ -539,7 +542,11 @@ func wrapHelp(items []string, width int) string {
 		}
 	}
 	lines = append(lines, cur)
-	return dimStyle.Render(strings.Join(lines, "\n"))
+	return strings.Join(lines, "\n")
+}
+
+func helpKey(key, label string) string {
+	return keyStyle.Render(key) + " " + labelStyle.Render(label)
 }
 
 // bottomView renders everything pinned below the list: files of the selected
@@ -575,11 +582,16 @@ func (m model) bottomView() string {
 	}
 	b.WriteString(status + "\n")
 	if m.focus == focusFiles {
-		b.WriteString(wrapHelp([]string{"j/k file", "enter/v diff", "e edit", "tab/esc back", "q quit"}, m.width))
+		b.WriteString(wrapHelp([]string{
+			helpKey("j/k", "file"), helpKey("enter/v", "diff"), helpKey("e", "edit"),
+			helpKey("tab/esc", "back"), helpKey("q", "quit"),
+		}, m.width))
 	} else {
 		b.WriteString(wrapHelp([]string{
-			"enter checkout", "tab files", "v diff", "o open PR", "y copy", "d delete",
-			"s sync+prune", "S submit", "r restack", "R reload", "q quit",
+			helpKey("enter", "checkout"), helpKey("tab", "files"), helpKey("v", "diff"),
+			helpKey("o", "open PR"), helpKey("y", "copy"), helpKey("d", "delete"),
+			helpKey("s", "sync+prune"), helpKey("S", "submit"), helpKey("r", "restack"),
+			helpKey("R", "reload"), helpKey("q", "quit"),
 		}, m.width))
 	}
 	return b.String()
@@ -671,14 +683,14 @@ func (m model) row(i int) string {
 
 func (m model) View() string {
 	if m.err != nil {
-		return errStyle.Render("stax: "+m.err.Error()) + dimStyle.Render("\n\nq to quit")
+		return errStyle.Render("shortstack: "+m.err.Error()) + dimStyle.Render("\n\nq to quit")
 	}
 	if m.state == nil {
 		return dimStyle.Render("loading…")
 	}
 
 	repo := m.state.Root[strings.LastIndex(m.state.Root, "/")+1:]
-	header := titleStyle.Render("STAX ▸ " + repo)
+	header := titleStyle.Render("SHORTSTACK ▸ " + repo)
 
 	start, end := m.window()
 	rows := make([]string, 0, 2*(end-start))
@@ -713,7 +725,7 @@ func main() {
 	if *dump {
 		state, err := loadRepoState(".")
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "stax:", err)
+			fmt.Fprintln(os.Stderr, "shortstack:", err)
 			os.Exit(1)
 		}
 		for _, br := range state.Branches {
@@ -736,7 +748,7 @@ func main() {
 	}
 
 	if _, err := tea.NewProgram(model{}, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run(); err != nil {
-		fmt.Fprintln(os.Stderr, "stax:", err)
+		fmt.Fprintln(os.Stderr, "shortstack:", err)
 		os.Exit(1)
 	}
 }

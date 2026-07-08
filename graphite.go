@@ -42,7 +42,6 @@ type Branch struct {
 	IsTrunk      bool
 	NeedsRestack bool // parent moved since this branch was stacked
 	NeedsSubmit  bool // never submitted, or commits since last submit
-	Submitted    bool // submitted at least once
 	Time         time.Time
 	TipRev       string // this branch's recorded revision
 	BaseRev      string // recorded parent revision it's stacked on; "" for trunk
@@ -242,8 +241,7 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 			if parent, ok := branches[info.ParentBranchName]; ok {
 				b.NeedsRestack = info.ParentBranchRevision != parent.BranchRevision
 			}
-			b.Submitted = info.LastSubmittedVersion != nil
-			b.NeedsSubmit = !b.Submitted || info.LastSubmittedVersion.HeadSha != info.BranchRevision
+			b.NeedsSubmit = info.LastSubmittedVersion == nil || info.LastSubmittedVersion.HeadSha != info.BranchRevision
 		}
 		out[i] = b
 	}

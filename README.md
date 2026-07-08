@@ -1,4 +1,4 @@
-# stax
+# shortstack
 
 A fast TUI for [Graphite](https://graphite.dev) stacks — the VS Code Graphite
 sidebar, in your terminal, without the lag.
@@ -6,18 +6,29 @@ sidebar, in your terminal, without the lag.
 ## Why
 
 graphite-tui is built on Ink (React in the terminal) and shells out to `gt`
-(a Node CLI, ~400ms per call) for everything. stax is Go + bubbletea and reads
+(a Node CLI, ~400ms per call) for everything. shortstack is Go + bubbletea and reads
 Graphite's metadata straight from `.git/.graphite_cache_persist` — rendering
 never spawns a process. `gt` only runs for mutations (sync, restack).
 
-## Install & usage
+## Setup
+
+Prereqs: [Go](https://go.dev/dl/) 1.22+ and the [Graphite CLI](https://graphite.dev/docs/install-the-cli)
+(`gt`, with `gt init` run in your repo). Optional: [`gh`](https://cli.github.com)
+authenticated, only needed for the `o` open-PR key. macOS assumed (`open`, `pbcopy`).
 
 ```sh
-go install .           # from this repo → ~/go/bin/stax (make sure it's on PATH)
+git clone <this-repo> && cd shortstack
+go install .                          # → ~/go/bin/shortstack
 
-stax                   # run inside any gt-initialized repo
-stax --dump            # print stack state without the TUI
+# if ~/go/bin isn't on your PATH:
+echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.zshrc
+
+cd your-gt-repo && shortstack         # run inside any gt-initialized repo
+shortstack --dump                     # print stack state without the TUI
 ```
+
+Two direct dependencies (bubbletea, lipgloss); one ~5 MB static binary; no
+config files, no daemon.
 
 | Key | Action |
 |-----|--------|
