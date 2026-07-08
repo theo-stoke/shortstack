@@ -116,7 +116,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "s":
 			if m.busy == "" {
 				m.busy = "gt sync"
-				return m, runCmd(m.busy, "gt", "sync", "--no-interactive")
+				// -f: delete merged/closed branches without prompting (prompts
+				// are suppressed by --no-interactive, so without -f they'd survive)
+				return m, runCmd(m.busy, "gt", "sync", "--no-interactive", "-f")
 			}
 		case "r":
 			if m.busy == "" {
