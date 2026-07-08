@@ -4,9 +4,9 @@ import (
 	"testing"
 )
 
-// main(trunk) ← mid ← {leaf, leaf2} (a mid-stack fork), plus a sibling stack
-// "side" off main and an orphan that must be excluded. mid is submitted &
-// clean; leaf needs restack (stale parent rev) and submit.
+// main(trunk) ← mid ← {leaf, leaf2} (a mid-stack fork), plus a STALE sibling
+// stack "side" off main (parent rev doesn't match main's) and an orphan that
+// must be excluded. mid is submitted & clean; leaf needs restack and submit.
 const fixture = `{
   "branches": [
     ["main", {"children": ["mid", "side"], "branchRevision": "aaa", "validationResult": "TRUNK"}],
@@ -16,7 +16,7 @@ const fixture = `{
               "validationResult": "VALID"}],
     ["leaf2", {"children": [], "branchRevision": "fff", "parentBranchName": "mid", "parentBranchRevision": "bbb",
                "validationResult": "VALID"}],
-    ["side", {"children": [], "branchRevision": "eee", "parentBranchName": "main", "parentBranchRevision": "aaa",
+    ["side", {"children": [], "branchRevision": "eee", "parentBranchName": "main", "parentBranchRevision": "old",
               "validationResult": "VALID", "lastSubmittedVersion": {"headSha": "eee"}}],
     ["orphan", {"children": [], "branchRevision": "ddd", "validationResult": "BAD_PARENT_NAME"}]
   ]
@@ -34,7 +34,10 @@ func TestDisplayOrder(t *testing.T) {
 	rows := displayOrder(branches, trunk, map[string]refMeta{})
 
 	wantNames := []string{"leaf", "leaf2", "mid", "side", "main"}
-	wantRails := []string{"○     ", "│ ○   ", "○─╯   ", "│   ○ ", "○───╯ "}
+	// clean branches sit on the trunk rail (col 0); leaf's rail is dotted
+	// (stale base); side is stale, so it hangs offset on a dotted rail
+	wantRails := []string{"○   ", "┆ ○ ", "○─╯ ", "│ ○ ", "○─╯ "}
+	wantBelow := []string{"┆   ", "┆ │ ", "│   ", "│ ┆ ", ""}
 	if len(rows) != len(wantNames) {
 		t.Fatalf("got %d rows, want %d (orphan excluded)", len(rows), len(wantNames))
 	}
@@ -45,23 +48,27 @@ func TestDisplayOrder(t *testing.T) {
 		if rows[i].Rail != wantRails[i] {
 			t.Errorf("rail[%s] = %q, want %q", rows[i].Name, rows[i].Rail, wantRails[i])
 		}
+		if rows[i].RailBelow != wantBelow[i] {
+			t.Errorf("railBelow[%s] = %q, want %q", rows[i].Name, rows[i].RailBelow, wantBelow[i])
+		}
 	}
 
-	leaf, mid, side, main := rows[0], rows[2], rows[3], rows[4]
+	leaf, leaf2, mid, side, main := rows[0], rows[1], rows[2], rows[3], rows[4]
 	if !leaf.NeedsRestack || !leaf.NeedsSubmit {
 		t.Errorf("leaf: restack=%v submit=%v, want both true", leaf.NeedsRestack, leaf.NeedsSubmit)
 	}
-	if mid.NeedsRestack || mid.NeedsSubmit {
-		t.Errorf("mid: restack=%v submit=%v, want both false", mid.NeedsRestack, mid.NeedsSubmit)
+	if mid.NeedsRestack || mid.NeedsSubmit || mid.Col != 0 {
+		t.Errorf("mid: restack=%v submit=%v col=%d, want false/false/0 (clean stack on the trunk rail)",
+			mid.NeedsRestack, mid.NeedsSubmit, mid.Col)
 	}
-	if side.Col != 2 {
-		t.Errorf("side.Col = %d, want 2 (sibling stack forks after mid's subtree)", side.Col)
+	if side.Col != 1 || !side.NeedsRestack {
+		t.Errorf("side: col=%d restack=%v, want 1/true (stale stack hangs offset)", side.Col, side.NeedsRestack)
+	}
+	if leaf2.Col != 1 {
+		t.Errorf("leaf2.Col = %d, want 1 (mid-stack fork moves right)", leaf2.Col)
 	}
 	if leaf.BaseRev != "stale" || leaf.TipRev != "ccc" {
 		t.Errorf("leaf revs = %q..%q, want stale..ccc", leaf.BaseRev, leaf.TipRev)
-	}
-	if rows[1].Col != 1 {
-		t.Errorf("leaf2.Col = %d, want 1 (mid-stack fork moves right)", rows[1].Col)
 	}
 	if !main.IsTrunk || main.Col != 0 || main.NeedsRestack || main.NeedsSubmit {
 		t.Errorf("trunk flags wrong: %+v", main)

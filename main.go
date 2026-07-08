@@ -299,7 +299,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft:
 			start, end := m.window()
-			if i := start + msg.Y - listTop; i >= start && i < end {
+			if i := start + (msg.Y-listTop)/2; i >= start && i < end && msg.Y >= listTop {
 				if i == m.cursor {
 					return m, m.checkout(i) // second click on a row checks it out
 				}
@@ -308,7 +308,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight:
 			start, end := m.window()
-			if i := start + msg.Y - listTop; i >= start && i < end {
+			if i := start + (msg.Y-listTop)/2; i >= start && i < end && msg.Y >= listTop {
 				m.setCursor(i)
 				return m, m.openPR()
 			}
@@ -539,9 +539,10 @@ func (m model) bottomView() string {
 }
 
 // window returns the [start, end) slice of branches visible in the list area.
+// Each branch takes two screen lines: its row plus the rail connector below.
 func (m model) window() (int, int) {
 	n := len(m.state.Branches)
-	avail := m.height - listTop - lipgloss.Height(m.bottomView()) - 1
+	avail := (m.height - listTop - lipgloss.Height(m.bottomView()) - 1) / 2
 	if avail < 3 {
 		avail = 3
 	}
@@ -633,9 +634,12 @@ func (m model) View() string {
 	header := titleStyle.Render("STAX ▸ " + repo)
 
 	start, end := m.window()
-	rows := make([]string, 0, end-start)
+	rows := make([]string, 0, 2*(end-start))
 	for i := start; i < end; i++ {
 		rows = append(rows, m.row(i))
+		if i < end-1 && m.state.Branches[i].RailBelow != "" {
+			rows = append(rows, "  "+railStyle.Render(m.state.Branches[i].RailBelow))
+		}
 	}
 
 	top := header + "\n\n" + strings.Join(rows, "\n")
@@ -676,6 +680,9 @@ func main() {
 			}
 			fmt.Printf("%s %s %-60s restack=%-5v submit=%-5v %s\n",
 				cur, br.Rail, subject, br.NeedsRestack, br.NeedsSubmit, relTime(br.Time))
+			if br.RailBelow != "" {
+				fmt.Printf("  %s\n", br.RailBelow)
+			}
 		}
 		fmt.Printf("dirty files: %d\n", len(state.Dirty))
 		return

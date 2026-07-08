@@ -38,6 +38,7 @@ type Branch struct {
 	Subject      string // tip commit subject; shown instead of the name, like the sidebar
 	Col          int    // rail column in the tree gutter
 	Rail         string // unstyled gutter cells; '○' placeholder at rune Col*2
+	RailBelow    string // connector row under this one; "" on the last row
 	IsTrunk      bool
 	NeedsRestack bool // parent moved since this branch was stacked
 	NeedsSubmit  bool // never submitted, or commits since last submit
@@ -121,9 +122,18 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 		return out
 	}
 
-	// column assignment: first child continues the parent's column, each
-	// later sibling stack forks right after the previous sibling's subtree
-	// width — the fork/merge glyphs are what make it read as a tree
+	stale := func(name string) bool {
+		info := branches[name]
+		parent, ok := branches[info.ParentBranchName]
+		return ok && info.ParentBranchRevision != parent.BranchRevision
+	}
+
+	// column assignment, matching the Graphite sidebar: every stack
+	// originates on trunk, so clean stacks sit ON the trunk rail (col 0);
+	// stale (needs-restack) ones hang one column right with a dotted rail.
+	// Mid-stack forks move right after the previous sibling's subtree width.
+	// ponytail: a clean stack's mid-fork can collide with the stale lane at
+	// col 1 — switch to per-lane allocation if that ever bites
 	cols := map[string]int{}
 	laid := map[string]bool{} // guard against cycles in a corrupt cache
 	var layout func(name string, col int) int
@@ -135,7 +145,15 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 		cols[name] = col
 		w := 0
 		for _, ch := range valid(name) {
-			w += layout(ch, col+w)
+			if name == trunk {
+				c := 0
+				if stale(ch) {
+					c = 1
+				}
+				layout(ch, c)
+			} else {
+				w += layout(ch, col+w)
+			}
 		}
 		return max(w, 1)
 	}
@@ -163,12 +181,14 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 		ncols = max(ncols, cols[name]+1)
 	}
 
-	grid := make([][]rune, len(order))
+	// grid rows alternate: branch rows at 2i, connector rows at 2i+1 — the
+	// connector rows are what make the rail read as one continuous line
+	grid := make([][]rune, 2*len(order))
 	for i := range grid {
 		grid[i] = []rune(strings.Repeat(" ", ncols*2))
 	}
 	for _, name := range order {
-		grid[index[name]][cols[name]*2] = '○'
+		grid[2*index[name]][cols[name]*2] = '○'
 	}
 	for _, name := range order {
 		if name == trunk {
@@ -179,21 +199,26 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 			continue
 		}
 		c := cols[name] * 2
-		for r := index[name] + 1; r < p; r++ {
+		vert := '│'
+		if stale(name) {
+			vert = '┆' // dotted: this branch's base is a stale parent
+		}
+		for r := 2*index[name] + 1; r < 2*p; r++ {
 			if grid[r][c] == ' ' {
-				grid[r][c] = '│'
+				grid[r][c] = vert
 			}
 		}
 		if pc := cols[branches[name].ParentBranchName] * 2; c > pc {
+			row := grid[2*p]
 			for x := pc + 1; x < c; x++ {
-				switch grid[p][x] {
+				switch row[x] {
 				case ' ':
-					grid[p][x] = '─'
+					row[x] = '─'
 				case '╯':
-					grid[p][x] = '┴'
+					row[x] = '┴'
 				}
 			}
-			grid[p][c] = '╯'
+			row[c] = '╯'
 		}
 	}
 
@@ -204,10 +229,13 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 			Name:    name,
 			Subject: meta[name].Subject,
 			Col:     cols[name],
-			Rail:    string(grid[i]), // uniform width: subjects align in a fixed column
+			Rail:    string(grid[2*i]), // uniform width: subjects align in a fixed column
 			IsTrunk: name == trunk,
 			Time:    meta[name].Time,
 			TipRev:  info.BranchRevision,
+		}
+		if i < len(order)-1 {
+			b.RailBelow = string(grid[2*i+1])
 		}
 		if !b.IsTrunk {
 			b.BaseRev = info.ParentBranchRevision
