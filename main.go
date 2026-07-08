@@ -365,21 +365,53 @@ func (m *model) openPR() tea.Cmd {
 	}
 }
 
-// diff hands the terminal to `git diff` so the user's own pager (delta, less)
-// renders it. file == "" diffs the whole selection.
+// diffPager picks the pager for the diff view: the user's own git pager when
+// configured, delta when installed, else less without quit-at-eof so short
+// diffs don't flash by and vanish.
+func diffPager() string {
+	if out, _ := exec.Command("git", "config", "--get", "core.pager").Output(); strings.TrimSpace(string(out)) != "" {
+		return "" // respect the user's own config
+	}
+	if _, err := exec.LookPath("delta"); err == nil {
+		return "delta --paging=always --line-numbers"
+	}
+	return "less -+F -RX"
+}
+
+// diff hands the terminal to `git diff` in a real pager. file == "" diffs the
+// whole selection.
 func (m model) diff(file string) tea.Cmd {
 	key := m.filesKey()
 	if key == "" {
 		return nil
 	}
-	if strings.HasPrefix(key, "@dirty") {
-		key = "HEAD"
+	var args []string
+	if pager := diffPager(); pager != "" {
+		args = append(args, "-c", "core.pager="+pager)
 	}
-	args := []string{"diff", key}
+	untracked := false
 	if file != "" {
+		for _, f := range m.selectedFiles() {
+			if f.Path == file && f.Status == "?" {
+				untracked = true
+			}
+		}
+	}
+	switch {
+	case untracked: // not in HEAD; --no-index shows the whole file as added
+		args = append(args, "diff", "--no-index", "--", "/dev/null", file)
+	case strings.HasPrefix(key, "@dirty"):
+		args = append(args, "diff", "HEAD")
+	default:
+		args = append(args, "diff", key)
+	}
+	if file != "" && !untracked {
 		args = append(args, "--", file)
 	}
-	return execCmd("diff", "git", args...)
+	// --no-index exits 1 whenever the files differ, so ignore the exit code
+	return tea.ExecProcess(exec.Command("git", args...), func(error) tea.Msg {
+		return doneMsg{"diff", "", nil}
+	})
 }
 
 func (m model) edit(file string) tea.Cmd {

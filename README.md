@@ -14,7 +14,10 @@ never spawns a process. `gt` only runs for mutations (sync, restack).
 
 Prereqs: [Go](https://go.dev/dl/) 1.22+ and the [Graphite CLI](https://graphite.dev/docs/install-the-cli)
 (`gt`, with `gt init` run in your repo). Optional: [`gh`](https://cli.github.com)
-authenticated, only needed for the `o` open-PR key. macOS assumed (`open`, `pbcopy`).
+authenticated (for the PR/CI column and the `o` open-PR key) and
+[`delta`](https://github.com/dandavison/delta) (`brew install git-delta`) for a
+syntax-highlighted diff view — without it `v` falls back to plain less.
+macOS assumed (`open`, `pbcopy`).
 
 ```sh
 go install github.com/theo-stoke/shortstack@latest   # once published
