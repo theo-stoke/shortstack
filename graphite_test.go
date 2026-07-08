@@ -74,3 +74,22 @@ func TestDisplayOrder(t *testing.T) {
 		t.Errorf("trunk flags wrong: %+v", main)
 	}
 }
+
+func TestBuildRows(t *testing.T) {
+	files := []fileChange{
+		{Status: "M", Path: "a/b/one.go"},
+		{Status: "A", Path: "a/b/two.go"},
+		{Status: "M", Path: "root.go"},
+	}
+
+	rows := buildRows(files, nil)
+	if len(rows) != 4 || !rows[0].dir || rows[0].label != "a/b" ||
+		rows[1].label != "one.go" || rows[2].label != "two.go" || rows[3].label != "root.go" {
+		t.Fatalf("expanded rows wrong: %+v", rows)
+	}
+
+	rows = buildRows(files, map[string]bool{"a/b": true})
+	if len(rows) != 2 || !rows[0].dir || rows[0].n != 2 || rows[1].label != "root.go" {
+		t.Fatalf("collapsed rows wrong: %+v", rows)
+	}
+}

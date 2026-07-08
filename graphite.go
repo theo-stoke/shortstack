@@ -303,11 +303,24 @@ func loadRepoState(dir string) (*RepoState, error) {
 		dirty = strings.Split(status, "\n")
 	}
 
+	list := displayOrder(branches, trunk, meta)
+	if len(dirty) > 0 {
+		// inline "Uncommitted changes" row above trunk, like the sidebar;
+		// Name == "" marks it as a pseudo-branch
+		pad := strings.Repeat(" ", len([]rune(list[len(list)-1].Rail))-1)
+		trunkRow := list[len(list)-1]
+		list = append(list[:len(list)-1], Branch{
+			Subject:   fmt.Sprintf("Uncommitted changes (%d)", len(dirty)),
+			Rail:      "○" + pad,
+			RailBelow: "│" + pad,
+		}, trunkRow)
+	}
+
 	return &RepoState{
 		Root:     root,
 		Current:  current,
 		PRBase:   prBase,
-		Branches: displayOrder(branches, trunk, meta),
+		Branches: list,
 		Dirty:    dirty,
 	}, nil
 }

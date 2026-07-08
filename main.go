@@ -1,10 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,7 +34,7 @@ var (
 
 const (
 	listTop  = 2  // rows above the branch list: title + blank line
-	maxFiles = 10 // files shown in the panel at once
+	maxFiles = 10 // file-panel rows shown at once
 )
 
 type loadedMsg struct {
@@ -46,9 +49,9 @@ type doneMsg struct {
 }
 
 type fileChange struct {
-	Status string // A/M/D/R…
+	Status string // A/M/D/R… or ? for untracked
 	Path   string
-	Add    int // -1 for binary files
+	Add    int // -1 when unknown (binary or untracked)
 	Del    int
 }
 
@@ -57,7 +60,15 @@ type filesMsg struct {
 	files []fileChange
 }
 
+type prInfo struct {
+	Number int
+	CI     string // "pass" | "fail" | "pending" | ""
+}
+
+type prsMsg map[string]prInfo
+
 type tickMsg struct{}
+type prTickMsg struct{}
 
 const (
 	focusBranches = iota
@@ -70,7 +81,9 @@ type model struct {
 	cursor     int
 	focus      int
 	fileCursor int
-	files      map[string][]fileChange // "base..tip" -> changed files
+	files      map[string][]fileChange // filesKey() -> changed files
+	collapsed  map[string]bool         // file-panel directories folded shut
+	prs        map[string]prInfo       // branch name -> PR number + CI state
 	busy       string                  // label of in-flight command; "" when idle
 	confirm    string                  // branch pending delete; "" when none
 	lastMsg    string
@@ -91,41 +104,89 @@ func runCmd(label string, name string, args ...string) tea.Cmd {
 	}
 }
 
-// openCmd resolves the branch's PR number via gh and opens its Graphite page.
-// ponytail: PR numbers only live server-side; gh is the cheapest local oracle.
-func openCmd(prBase, name string) tea.Cmd {
+// execCmd hands the terminal to an interactive command — editors, pagers and
+// gt prompts all work; shortstack resumes when it exits.
+func execCmd(label string, name string, args ...string) tea.Cmd {
+	return tea.ExecProcess(exec.Command(name, args...), func(err error) tea.Msg {
+		return doneMsg{label, "", err}
+	})
+}
+
+// prCmd fetches PR numbers and CI rollups for all open PRs in one gh call.
+// ponytail: PR/CI data only lives server-side; gh is already authenticated
+// and Graphite shows the same GitHub checks.
+func prCmd() tea.Cmd {
 	return func() tea.Msg {
-		label := "open " + name
-		if prBase == "" {
-			return doneMsg{label, "no github remote", fmt.Errorf("no github remote")}
-		}
-		out, err := exec.Command("gh", "pr", "view", name, "--json", "number", "-q", ".number").CombinedOutput()
+		out, err := exec.Command("gh", "pr", "list",
+			"--json", "number,headRefName,statusCheckRollup", "--limit", "200").Output()
 		if err != nil {
-			return doneMsg{label, "no PR found for " + name + ": " + strings.TrimSpace(string(out)), err}
+			return prsMsg(nil)
 		}
-		url := prBase + "/" + strings.TrimSpace(string(out))
-		// ponytail: macOS `open`; wire xdg-open if this ever runs on linux
-		if err := exec.Command("open", url).Run(); err != nil {
-			return doneMsg{label, url, err}
+		var raw []struct {
+			Number            int    `json:"number"`
+			HeadRefName       string `json:"headRefName"`
+			StatusCheckRollup []struct {
+				Status     string `json:"status"`     // CheckRun: COMPLETED, IN_PROGRESS…
+				Conclusion string `json:"conclusion"` // CheckRun: SUCCESS, FAILURE…
+				State      string `json:"state"`      // StatusContext: SUCCESS, PENDING…
+			} `json:"statusCheckRollup"`
 		}
-		return doneMsg{label, "", nil}
+		if json.Unmarshal(out, &raw) != nil {
+			return prsMsg(nil)
+		}
+		prs := prsMsg{}
+		for _, p := range raw {
+			ci := ""
+			for _, c := range p.StatusCheckRollup {
+				outcome := c.Conclusion
+				if c.State != "" {
+					outcome = c.State
+				}
+				if c.Status != "" && c.Status != "COMPLETED" {
+					outcome = "PENDING"
+				}
+				switch outcome {
+				case "FAILURE", "ERROR", "TIMED_OUT":
+					ci = "fail"
+				case "PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "":
+					if ci != "fail" {
+						ci = "pending"
+					}
+				default: // SUCCESS, SKIPPED, NEUTRAL, CANCELLED, STALE
+					if ci == "" {
+						ci = "pass"
+					}
+				}
+			}
+			prs[p.HeadRefName] = prInfo{p.Number, ci}
+		}
+		return prs
 	}
 }
 
-func copyCmd(name string) tea.Cmd {
-	return func() tea.Msg {
-		cmd := exec.Command("pbcopy") // ponytail: macOS only
-		cmd.Stdin = strings.NewReader(name)
-		return doneMsg{"copied " + name, "", cmd.Run()}
-	}
-}
-
-// filesCmd fetches name-status (for A/M/D letters) and numstat (for +/-
-// counts) and merges them by path.
+// filesCmd fetches the changed files for a filesKey: either a branch's
+// base..tip range, or "@dirty…" for the working tree (staged + unstaged +
+// untracked).
 func filesCmd(key string) tea.Cmd {
 	return func() tea.Msg {
 		status := map[string]string{}
-		if out, err := exec.Command("git", "diff", "--name-status", key).Output(); err == nil {
+		numstatArgs := []string{"diff", "--numstat", key}
+		if strings.HasPrefix(key, "@dirty") {
+			numstatArgs = []string{"diff", "--numstat", "HEAD"}
+			if out, err := exec.Command("git", "status", "--porcelain").Output(); err == nil {
+				for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+					if len(l) < 4 {
+						continue
+					}
+					p := l[3:]
+					if _, renamed, ok := strings.Cut(p, " -> "); ok {
+						p = renamed
+					}
+					letter := strings.TrimSpace(l[:2])[:1] // "M ", " M", "??" → M/M/?
+					status[p] = letter
+				}
+			}
+		} else if out, err := exec.Command("git", "diff", "--name-status", key).Output(); err == nil {
 			for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 				parts := strings.Split(l, "\t")
 				if len(parts) >= 2 {
@@ -133,8 +194,10 @@ func filesCmd(key string) tea.Cmd {
 				}
 			}
 		}
+
+		seen := map[string]bool{}
 		var files []fileChange
-		out, _ := exec.Command("git", "diff", "--numstat", key).Output()
+		out, _ := exec.Command("git", numstatArgs...).Output()
 		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			parts := strings.Split(l, "\t")
 			if len(parts) != 3 {
@@ -150,8 +213,16 @@ func filesCmd(key string) tea.Cmd {
 				f.Add, _ = strconv.Atoi(parts[0])
 				f.Del, _ = strconv.Atoi(parts[1])
 			}
+			seen[f.Path] = true
 			files = append(files, f)
 		}
+		// untracked files appear in status but never in numstat
+		for p, s := range status {
+			if !seen[p] {
+				files = append(files, fileChange{Path: p, Status: s, Add: -1, Del: -1})
+			}
+		}
+		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 		return filesMsg{key, files}
 	}
 }
@@ -160,8 +231,12 @@ func tick() tea.Cmd {
 	return tea.Tick(2*time.Second, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
+func prTick() tea.Cmd {
+	return tea.Tick(60*time.Second, func(time.Time) tea.Msg { return prTickMsg{} })
+}
+
 func (m model) Init() tea.Cmd {
-	return tea.Batch(loadCmd, tick())
+	return tea.Batch(loadCmd, tick(), prCmd(), prTick())
 }
 
 func (m model) selected() *Branch {
@@ -171,16 +246,23 @@ func (m model) selected() *Branch {
 	return &m.state.Branches[m.cursor]
 }
 
+// filesKey identifies the diff shown for the selected row: a branch's
+// recorded base..tip, or a fingerprint of the working tree for the
+// "Uncommitted changes" pseudo-row (so the cache refreshes as files change).
 func (m model) filesKey() string {
 	b := m.selected()
-	if b == nil || b.IsTrunk || b.BaseRev == "" {
+	if b == nil || b.IsTrunk {
+		return ""
+	}
+	if b.Name == "" {
+		return "@dirty:" + strings.Join(m.state.Dirty, "|")
+	}
+	if b.BaseRev == "" {
 		return ""
 	}
 	return b.BaseRev + ".." + b.TipRev
 }
 
-// selectedFiles returns the cached file list for the selected branch, or nil
-// if it hasn't loaded yet.
 func (m model) selectedFiles() []fileChange {
 	if key := m.filesKey(); key != "" {
 		return m.files[key]
@@ -188,7 +270,7 @@ func (m model) selectedFiles() []fileChange {
 	return nil
 }
 
-// ensureFiles fetches the selected branch's file list if it isn't cached.
+// ensureFiles fetches the selected row's file list if it isn't cached.
 func (m model) ensureFiles() tea.Cmd {
 	key := m.filesKey()
 	if key == "" {
@@ -200,12 +282,41 @@ func (m model) ensureFiles() tea.Cmd {
 	return filesCmd(key)
 }
 
-func (m model) selectedFilePath() string {
-	files := m.selectedFiles()
-	if len(files) == 0 || m.fileCursor >= len(files) {
-		return ""
+// panelRow is one line of the files panel: a directory header or a file.
+type panelRow struct {
+	dir   bool
+	key   string // directory path (toggle target / file's parent)
+	label string // dir path, or file basename
+	n     int    // files under a dir header
+	f     fileChange
+}
+
+// buildRows groups files under directory headers; collapsed dirs hide their
+// files. Files are pre-sorted by path, so each dir's files are contiguous.
+func buildRows(files []fileChange, collapsed map[string]bool) []panelRow {
+	counts := map[string]int{}
+	for _, f := range files {
+		counts[path.Dir(f.Path)]++
 	}
-	return files[m.fileCursor].Path
+	var rows []panelRow
+	last := "\x00"
+	for _, f := range files {
+		dir := path.Dir(f.Path)
+		if dir != last {
+			if dir != "." {
+				rows = append(rows, panelRow{dir: true, key: dir, label: dir, n: counts[dir]})
+			}
+			last = dir
+		}
+		if dir == "." || !collapsed[dir] {
+			rows = append(rows, panelRow{key: dir, label: path.Base(f.Path), f: f})
+		}
+	}
+	return rows
+}
+
+func (m model) panelRows() []panelRow {
+	return buildRows(m.selectedFiles(), m.collapsed)
 }
 
 func (m *model) setCursor(i int) {
@@ -220,7 +331,7 @@ func (m *model) checkout(i int) tea.Cmd {
 		return nil
 	}
 	name := m.state.Branches[i].Name
-	if name == m.state.Current {
+	if name == "" || name == m.state.Current {
 		return nil
 	}
 	m.busy = "checkout " + name
@@ -230,27 +341,45 @@ func (m *model) checkout(i int) tea.Cmd {
 
 func (m *model) openPR() tea.Cmd {
 	b := m.selected()
-	if b == nil || b.IsTrunk || m.busy != "" {
+	if b == nil || b.IsTrunk || b.Name == "" || m.busy != "" || m.state.PRBase == "" {
 		return nil
 	}
+	if pi, ok := m.prs[b.Name]; ok { // number already known from gh pr list
+		url := fmt.Sprintf("%s/%d", m.state.PRBase, pi.Number)
+		return runCmd("open "+url, "open", url)
+	}
 	m.busy = "open " + b.Name
-	return openCmd(m.state.PRBase, b.Name)
+	name, prBase := b.Name, m.state.PRBase
+	return func() tea.Msg { // fallback: resolve the number via gh pr view
+		label := "open " + name
+		out, err := exec.Command("gh", "pr", "view", name, "--json", "number", "-q", ".number").CombinedOutput()
+		if err != nil {
+			return doneMsg{label, "no PR found for " + name + ": " + strings.TrimSpace(string(out)), err}
+		}
+		url := prBase + "/" + strings.TrimSpace(string(out))
+		// ponytail: macOS `open`; wire xdg-open if this ever runs on linux
+		if err := exec.Command("open", url).Run(); err != nil {
+			return doneMsg{label, url, err}
+		}
+		return doneMsg{label, "", nil}
+	}
 }
 
 // diff hands the terminal to `git diff` so the user's own pager (delta, less)
-// renders it. file == "" diffs the whole branch.
+// renders it. file == "" diffs the whole selection.
 func (m model) diff(file string) tea.Cmd {
 	key := m.filesKey()
 	if key == "" {
 		return nil
 	}
+	if strings.HasPrefix(key, "@dirty") {
+		key = "HEAD"
+	}
 	args := []string{"diff", key}
 	if file != "" {
 		args = append(args, "--", file)
 	}
-	return tea.ExecProcess(exec.Command("git", args...), func(err error) tea.Msg {
-		return doneMsg{"diff", "", err}
-	})
+	return execCmd("diff", "git", args...)
 }
 
 func (m model) edit(file string) tea.Cmd {
@@ -262,9 +391,7 @@ func (m model) edit(file string) tea.Cmd {
 		ed = "code"
 	}
 	parts := append(strings.Fields(ed), file)
-	return tea.ExecProcess(exec.Command(parts[0], parts[1:]...), func(err error) tea.Msg {
-		return doneMsg{"edit " + file, "", err}
-	})
+	return execCmd("edit "+file, parts[0], parts[1:]...)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -274,14 +401,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		if m.busy == "" {
-			return m, tea.Batch(tick(), loadCmd)
+			return m, tea.Batch(tick(), loadCmd, m.ensureFiles())
 		}
 		return m, tick()
 
+	case prTickMsg:
+		return m, tea.Batch(prTick(), prCmd())
+
+	case prsMsg:
+		if msg != nil {
+			m.prs = msg
+		}
+
 	case loadedMsg:
-		prev := ""
-		if m.state != nil && m.cursor < len(m.state.Branches) {
-			prev = m.state.Branches[m.cursor].Name
+		prev := "\x00" // matches nothing; "" would be the pseudo-row
+		if b := m.selected(); b != nil {
+			prev = b.Name
 		}
 		m.state, m.err = msg.state, msg.err
 		if m.state != nil {
@@ -312,7 +447,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lastMsg = okStyle.Render(msg.label + " ✓")
 			m.lastOut = ""
 		}
-		return m, loadCmd
+		return m, tea.Batch(loadCmd, prCmd())
 
 	case tea.MouseMsg:
 		if m.state == nil {
@@ -358,22 +493,41 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		if m.focus == focusFiles {
-			files := m.selectedFiles()
+			rows := m.panelRows()
+			var row *panelRow
+			if m.fileCursor < len(rows) {
+				row = &rows[m.fileCursor]
+			}
 			switch msg.String() {
 			case "q", "ctrl+c":
 				return m, tea.Quit
 			case "j", "down":
-				if m.fileCursor < len(files)-1 {
+				if m.fileCursor < len(rows)-1 {
 					m.fileCursor++
 				}
 			case "k", "up":
 				if m.fileCursor > 0 {
 					m.fileCursor--
 				}
-			case "enter", "v":
-				return m, m.diff(m.selectedFilePath())
+			case "enter", "v", " ":
+				if row == nil {
+					break
+				}
+				if row.dir {
+					if m.collapsed == nil {
+						m.collapsed = map[string]bool{}
+					}
+					m.collapsed[row.key] = !m.collapsed[row.key]
+					if n := len(m.panelRows()); m.fileCursor >= n {
+						m.fileCursor = max(n-1, 0)
+					}
+				} else if msg.String() != " " {
+					return m, m.diff(row.f.Path)
+				}
 			case "e":
-				return m, m.edit(m.selectedFilePath())
+				if row != nil && !row.dir {
+					return m, m.edit(row.f.Path)
+				}
 			case "tab", "esc":
 				m.focus = focusBranches
 			}
@@ -402,24 +556,36 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.ensureFiles()
 			}
 		case "tab":
-			if len(m.selectedFiles()) > 0 {
+			if len(m.panelRows()) > 0 {
 				m.focus = focusFiles
 			}
 		case "v":
 			return m, m.diff("")
 		case "R":
-			return m, loadCmd
+			return m, tea.Batch(loadCmd, prCmd())
 		case "enter":
 			return m, m.checkout(m.cursor)
 		case "o":
 			return m, m.openPR()
 		case "y":
-			if b := m.selected(); b != nil {
+			if b := m.selected(); b != nil && b.Name != "" {
 				return m, copyCmd(b.Name)
 			}
 		case "d":
-			if b := m.selected(); b != nil && !b.IsTrunk && m.busy == "" {
+			if b := m.selected(); b != nil && !b.IsTrunk && b.Name != "" && m.busy == "" {
 				m.confirm = b.Name
+			}
+		case "c": // new commit on the current branch (stages all), restacks upstack
+			if m.busy == "" {
+				return m, execCmd("commit", "gt", "modify", "-c", "-a")
+			}
+		case "a": // amend into the current branch tip (stages all), restacks upstack
+			if m.busy == "" {
+				return m, execCmd("amend", "gt", "modify", "-a")
+			}
+		case "A": // absorb hunks into the right commits downstack
+			if m.busy == "" {
+				return m, execCmd("absorb", "gt", "absorb", "-a")
 			}
 		case "s":
 			if m.busy == "" {
@@ -444,6 +610,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func copyCmd(name string) tea.Cmd {
+	return func() tea.Msg {
+		cmd := exec.Command("pbcopy") // ponytail: macOS only
+		cmd.Stdin = strings.NewReader(name)
+		return doneMsg{"copied " + name, "", cmd.Run()}
+	}
+}
+
 func relTime(t time.Time) string {
 	if t.IsZero() {
 		return ""
@@ -463,7 +637,7 @@ func relTime(t time.Time) string {
 
 func statusColor(status string) lipgloss.Style {
 	switch status {
-	case "A":
+	case "A", "?":
 		return okStyle
 	case "D":
 		return errStyle
@@ -479,47 +653,70 @@ var panelStyle = lipgloss.NewStyle().
 	BorderForeground(lipgloss.Color("240")).
 	Padding(0, 1)
 
-// filesView renders the changed files of the selected branch in a border box.
+// filesView renders the selected row's changed files in a border box: files
+// grouped under directory headers, +/- counts on the right.
 func (m model) filesView() string {
 	b := m.selected()
 	if b == nil || b.IsTrunk {
 		return ""
 	}
 	files := m.selectedFiles()
+	rows := buildRows(files, m.collapsed)
+	label := b.Name
+	if label == "" {
+		label = "uncommitted"
+	}
 	inner := m.width - 4 // border + padding
 	var s strings.Builder
-	s.WriteString(dimStyle.Render(fmt.Sprintf("Files — %s (%d)", b.Name, len(files))))
-	if len(files) == 0 {
+	s.WriteString(dimStyle.Render(fmt.Sprintf("Files — %s (%d)", label, len(files))))
+	if len(rows) == 0 {
 		s.WriteString("\n" + dimStyle.Render("no changes"))
 	}
 	off := 0
-	if len(files) > maxFiles {
-		off = min(max(m.fileCursor-maxFiles/2, 0), len(files)-maxFiles)
+	if len(rows) > maxFiles {
+		off = min(max(m.fileCursor-maxFiles/2, 0), len(rows)-maxFiles)
 	}
-	for i := off; i < min(off+maxFiles, len(files)); i++ {
-		f := files[i]
-		countsPlain := "bin"
-		counts := dimStyle.Render(countsPlain)
-		if f.Add >= 0 {
-			countsPlain = fmt.Sprintf("+%d −%d", f.Add, f.Del)
-			counts = okStyle.Render(fmt.Sprintf("+%d", f.Add)) + " " + errStyle.Render(fmt.Sprintf("−%d", f.Del))
-		}
-		path := f.Path
-		if maxPath := inner - 3 - lipgloss.Width(countsPlain) - 1; maxPath > 3 {
-			if r := []rune(path); len(r) > maxPath {
-				path = "…" + string(r[len(r)-maxPath+1:]) // keep the filename end
+	for i := off; i < min(off+maxFiles, len(rows)); i++ {
+		r := rows[i]
+		focused := m.focus == focusFiles && i == m.fileCursor
+
+		if r.dir {
+			arrow := "▾ "
+			if m.collapsed[r.key] {
+				arrow = fmt.Sprintf("▸ (%d) ", r.n)
 			}
+			line := arrow + r.label + "/"
+			if focused {
+				s.WriteString("\n" + selectedStyle.Render(line+strings.Repeat(" ", max(inner-lipgloss.Width(line), 0))))
+			} else {
+				s.WriteString("\n" + dimStyle.Render(line))
+			}
+			continue
 		}
-		left := fmt.Sprintf("%-2s %s", f.Status, path)
+
+		countsPlain := "bin"
+		if r.f.Status == "?" {
+			countsPlain = "new"
+		}
+		counts := dimStyle.Render(countsPlain)
+		if r.f.Add >= 0 {
+			countsPlain = fmt.Sprintf("+%d −%d", r.f.Add, r.f.Del)
+			counts = okStyle.Render(fmt.Sprintf("+%d", r.f.Add)) + " " + errStyle.Render(fmt.Sprintf("−%d", r.f.Del))
+		}
+		indent := "  "
+		if r.key == "." {
+			indent = ""
+		}
+		left := fmt.Sprintf("%s%-2s %s", indent, r.f.Status, r.label)
 		pad := max(inner-lipgloss.Width(left)-lipgloss.Width(countsPlain), 1)
-		if m.focus == focusFiles && i == m.fileCursor {
+		if focused {
 			s.WriteString("\n" + selectedStyle.Render(left+strings.Repeat(" ", pad)+countsPlain))
 		} else {
-			s.WriteString("\n" + statusColor(f.Status).Render(left) + strings.Repeat(" ", pad) + counts)
+			s.WriteString("\n" + statusColor(r.f.Status).Render(left) + strings.Repeat(" ", pad) + counts)
 		}
 	}
-	if len(files) > maxFiles {
-		s.WriteString("\n" + dimStyle.Render(fmt.Sprintf("… %d more", len(files)-maxFiles)))
+	if len(rows) > maxFiles {
+		s.WriteString("\n" + dimStyle.Render(fmt.Sprintf("… %d more", len(rows)-maxFiles)))
 	}
 	return panelStyle.Width(max(m.width-2, 20)).Render(s.String())
 }
@@ -550,22 +747,11 @@ func helpKey(key, label string) string {
 }
 
 // bottomView renders everything pinned below the list: files of the selected
-// branch, uncommitted changes, error output, status line, and the key help.
+// row, error output, status line, and the key help.
 func (m model) bottomView() string {
 	var b strings.Builder
 	if fv := m.filesView(); fv != "" {
 		b.WriteString(fv + "\n")
-	}
-	if n := len(m.state.Dirty); n > 0 {
-		b.WriteString(dirtyStyle.Render(fmt.Sprintf("  Uncommitted changes (%d)", n)) + "\n")
-		show := min(n, 8)
-		for _, line := range m.state.Dirty[:show] {
-			b.WriteString(dimStyle.Render("    "+line) + "\n")
-		}
-		if n > show {
-			b.WriteString(dimStyle.Render(fmt.Sprintf("    … %d more", n-show)) + "\n")
-		}
-		b.WriteString("\n")
 	}
 	if m.lastOut != "" {
 		b.WriteString(errStyle.Render(tail(m.lastOut, 6)) + "\n\n")
@@ -583,13 +769,14 @@ func (m model) bottomView() string {
 	b.WriteString(status + "\n")
 	if m.focus == focusFiles {
 		b.WriteString(wrapHelp([]string{
-			helpKey("j/k", "file"), helpKey("enter/v", "diff"), helpKey("e", "edit"),
-			helpKey("tab/esc", "back"), helpKey("q", "quit"),
+			helpKey("j/k", "move"), helpKey("enter/v", "diff"), helpKey("space", "fold dir"),
+			helpKey("e", "edit"), helpKey("tab/esc", "back"), helpKey("q", "quit"),
 		}, m.width))
 	} else {
 		b.WriteString(wrapHelp([]string{
 			helpKey("enter", "checkout"), helpKey("tab", "files"), helpKey("v", "diff"),
-			helpKey("o", "open PR"), helpKey("y", "copy"), helpKey("d", "delete"),
+			helpKey("o", "open PR"), helpKey("y", "copy"), helpKey("c", "commit"),
+			helpKey("a", "amend"), helpKey("A", "absorb"), helpKey("d", "delete"),
 			helpKey("s", "sync+prune"), helpKey("S", "submit"), helpKey("r", "restack"),
 			helpKey("R", "reload"), helpKey("q", "quit"),
 		}, m.width))
@@ -612,19 +799,23 @@ func (m model) window() (int, int) {
 	return start, start + avail
 }
 
-// row renders one branch line: margin, rail gutter, subject, markers, time —
-// padded to the full terminal width. Rails are uniform width, so every
-// subject starts in the same column.
+// row renders one branch line: margin, rail gutter, subject, then markers,
+// CI dot, PR number and time on the right — padded to the full terminal
+// width. Rails are uniform width, so every subject starts in the same column.
 func (m model) row(i int) string {
 	br := m.state.Branches[i]
-	current := br.Name == m.state.Current
+	current := br.Name != "" && br.Name == m.state.Current
+	pseudo := br.Name == "" && !br.IsTrunk // the "Uncommitted changes" row
 
 	rail := []rune(br.Rail)
 	dotIdx := br.Col * 2
 	pre, post := string(rail[:dotIdx]), string(rail[dotIdx+1:])
 	dot := "○"
-	if current {
+	switch {
+	case current:
 		dot = "●"
+	case pseudo:
+		dot = "◌"
 	}
 
 	subject := br.Subject
@@ -639,15 +830,30 @@ func (m model) row(i int) string {
 
 	marks := " "
 	switch {
+	case pseudo, br.IsTrunk:
 	case br.NeedsRestack:
 		marks = "⟳"
-	case br.IsTrunk:
 	case br.NeedsSubmit:
 		marks = "⇡"
 	default:
 		marks = "✓"
 	}
-	right := marks + "  " + fmt.Sprintf("%4s", relTime(br.Time)) + " "
+
+	ci, ciStyled := " ", " "
+	pr := "      " // 6 cells, width of "#12345"
+	if pi, ok := m.prs[br.Name]; ok && !br.IsTrunk && !pseudo {
+		pr = fmt.Sprintf("#%-5d", pi.Number)
+		switch pi.CI {
+		case "pass":
+			ci, ciStyled = "●", okStyle.Render("●")
+		case "fail":
+			ci, ciStyled = "●", errStyle.Render("●")
+		case "pending":
+			ci, ciStyled = "●", restackStyle.Render("●")
+		}
+	}
+	when := fmt.Sprintf("%4s", relTime(br.Time))
+	right := marks + " " + ci + " " + pr + " " + when + " "
 
 	// truncate the subject so the right side always fits
 	fixed := lipgloss.Width(margin+pre+dot+post+" ") + lipgloss.Width(right)
@@ -672,13 +878,18 @@ func (m model) row(i int) string {
 		markStyle = submitStyle
 	}
 	styledDot := railStyle.Render(dot)
-	if current {
+	switch {
+	case current:
 		styledDot = currentStyle.Render(dot)
 		margin = currentStyle.Render(margin)
 		subject = boldStyle.Render(subject)
+	case pseudo:
+		styledDot = dirtyStyle.Render(dot)
+		subject = dirtyStyle.Render(subject)
 	}
 	return margin + railStyle.Render(pre) + styledDot + railStyle.Render(post) + " " + subject +
-		strings.Repeat(" ", pad) + markStyle.Render(marks) + "  " + dimStyle.Render(fmt.Sprintf("%4s", relTime(br.Time))) + " "
+		strings.Repeat(" ", pad) + markStyle.Render(marks) + " " + ciStyled + " " +
+		dimStyle.Render(pr) + " " + dimStyle.Render(when) + " "
 }
 
 func (m model) View() string {
@@ -743,7 +954,6 @@ func main() {
 				fmt.Printf("  %s\n", br.RailBelow)
 			}
 		}
-		fmt.Printf("dirty files: %d\n", len(state.Dirty))
 		return
 	}
 
