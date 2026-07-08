@@ -4,16 +4,18 @@ import (
 	"testing"
 )
 
-// main(trunk) ← mid ← leaf, plus a sibling stack "side" off main and an
-// orphan that must be excluded. mid is submitted & clean; leaf needs restack
-// (stale parent rev) and submit.
+// main(trunk) ← mid ← {leaf, leaf2} (a mid-stack fork), plus a sibling stack
+// "side" off main and an orphan that must be excluded. mid is submitted &
+// clean; leaf needs restack (stale parent rev) and submit.
 const fixture = `{
   "branches": [
     ["main", {"children": ["mid", "side"], "branchRevision": "aaa", "validationResult": "TRUNK"}],
-    ["mid", {"children": ["leaf"], "branchRevision": "bbb", "parentBranchName": "main", "parentBranchRevision": "aaa",
+    ["mid", {"children": ["leaf", "leaf2"], "branchRevision": "bbb", "parentBranchName": "main", "parentBranchRevision": "aaa",
              "validationResult": "VALID", "lastSubmittedVersion": {"headSha": "bbb"}}],
     ["leaf", {"children": [], "branchRevision": "ccc", "parentBranchName": "mid", "parentBranchRevision": "stale",
               "validationResult": "VALID"}],
+    ["leaf2", {"children": [], "branchRevision": "fff", "parentBranchName": "mid", "parentBranchRevision": "bbb",
+               "validationResult": "VALID"}],
     ["side", {"children": [], "branchRevision": "eee", "parentBranchName": "main", "parentBranchRevision": "aaa",
               "validationResult": "VALID", "lastSubmittedVersion": {"headSha": "eee"}}],
     ["orphan", {"children": [], "branchRevision": "ddd", "validationResult": "BAD_PARENT_NAME"}]
@@ -31,8 +33,8 @@ func TestDisplayOrder(t *testing.T) {
 
 	rows := displayOrder(branches, trunk, map[string]refMeta{})
 
-	wantNames := []string{"leaf", "mid", "side", "main"}
-	wantRails := []string{"○", "○", "│ ○", "○─╯"}
+	wantNames := []string{"leaf", "leaf2", "mid", "side", "main"}
+	wantRails := []string{"○   ", "│ ○ ", "○─╯ ", "○   ", "○   "}
 	if len(rows) != len(wantNames) {
 		t.Fatalf("got %d rows, want %d (orphan excluded)", len(rows), len(wantNames))
 	}
@@ -45,15 +47,18 @@ func TestDisplayOrder(t *testing.T) {
 		}
 	}
 
-	leaf, mid, side, main := rows[0], rows[1], rows[2], rows[3]
+	leaf, mid, side, main := rows[0], rows[2], rows[3], rows[4]
 	if !leaf.NeedsRestack || !leaf.NeedsSubmit {
 		t.Errorf("leaf: restack=%v submit=%v, want both true", leaf.NeedsRestack, leaf.NeedsSubmit)
 	}
 	if mid.NeedsRestack || mid.NeedsSubmit {
 		t.Errorf("mid: restack=%v submit=%v, want both false", mid.NeedsRestack, mid.NeedsSubmit)
 	}
-	if side.Col != 1 {
-		t.Errorf("side.Col = %d, want 1 (forked sibling stack)", side.Col)
+	if side.Col != 0 {
+		t.Errorf("side.Col = %d, want 0 (trunk children share the trunk rail)", side.Col)
+	}
+	if rows[1].Col != 1 {
+		t.Errorf("leaf2.Col = %d, want 1 (mid-stack fork moves right)", rows[1].Col)
 	}
 	if !main.IsTrunk || main.Col != 0 || main.NeedsRestack || main.NeedsSubmit {
 		t.Errorf("trunk flags wrong: %+v", main)

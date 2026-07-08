@@ -16,6 +16,7 @@ var (
 	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("252")).Background(lipgloss.Color("236")).Padding(0, 1)
 	selectedStyle = lipgloss.NewStyle().Background(lipgloss.Color("237"))
 	currentStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
+	boldStyle     = lipgloss.NewStyle().Bold(true)
 	dimStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("243"))
 	railStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 	restackStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
@@ -45,6 +46,7 @@ type model struct {
 	err     error
 	cursor  int
 	busy    string // label of in-flight command; "" when idle
+	confirm string // branch pending delete; "" when none
 	lastMsg string
 	lastOut string // output of last failed command
 	width   int
@@ -63,12 +65,48 @@ func runCmd(label string, name string, args ...string) tea.Cmd {
 	}
 }
 
+// openCmd resolves the branch's PR number via gh and opens its Graphite page.
+// ponytail: PR numbers only live server-side; gh is the cheapest local oracle.
+func openCmd(prBase, name string) tea.Cmd {
+	return func() tea.Msg {
+		label := "open " + name
+		if prBase == "" {
+			return doneMsg{label, "no github remote", fmt.Errorf("no github remote")}
+		}
+		out, err := exec.Command("gh", "pr", "view", name, "--json", "number", "-q", ".number").CombinedOutput()
+		if err != nil {
+			return doneMsg{label, "no PR found for " + name + ": " + strings.TrimSpace(string(out)), err}
+		}
+		url := prBase + "/" + strings.TrimSpace(string(out))
+		// ponytail: macOS `open`; wire xdg-open if this ever runs on linux
+		if err := exec.Command("open", url).Run(); err != nil {
+			return doneMsg{label, url, err}
+		}
+		return doneMsg{label, "", nil}
+	}
+}
+
+func copyCmd(name string) tea.Cmd {
+	return func() tea.Msg {
+		cmd := exec.Command("pbcopy") // ponytail: macOS only
+		cmd.Stdin = strings.NewReader(name)
+		return doneMsg{"copied " + name, "", cmd.Run()}
+	}
+}
+
 func tick() tea.Cmd {
 	return tea.Tick(2*time.Second, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
 func (m model) Init() tea.Cmd {
 	return tea.Batch(loadCmd, tick())
+}
+
+func (m model) selected() *Branch {
+	if m.state == nil || len(m.state.Branches) == 0 || m.cursor >= len(m.state.Branches) {
+		return nil
+	}
+	return &m.state.Branches[m.cursor]
 }
 
 func (m *model) checkout(i int) tea.Cmd {
@@ -82,6 +120,15 @@ func (m *model) checkout(i int) tea.Cmd {
 	m.busy = "checkout " + name
 	// ponytail: git switch, not gt checkout — same result, ~400ms faster
 	return runCmd(m.busy, "git", "switch", name)
+}
+
+func (m *model) openPR() tea.Cmd {
+	b := m.selected()
+	if b == nil || b.IsTrunk || m.busy != "" {
+		return nil
+	}
+	m.busy = "open " + b.Name
+	return openCmd(m.state.PRBase, b.Name)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -145,9 +192,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				m.cursor = i
 			}
+		case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight:
+			start, end := m.window()
+			if i := start + msg.Y - listTop; i >= start && i < end {
+				m.cursor = i
+				return m, m.openPR()
+			}
 		}
 
 	case tea.KeyMsg:
+		if m.confirm != "" { // pending delete confirmation
+			name := m.confirm
+			m.confirm = ""
+			if msg.String() == "y" {
+				m.busy = "delete " + name
+				return m, runCmd(m.busy, "gt", "delete", "-f", "--no-interactive", name)
+			}
+			return m, nil
+		}
 		switch msg.String() {
 		case "q", "ctrl+c":
 			return m, tea.Quit
@@ -169,12 +231,28 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, loadCmd
 		case "enter":
 			return m, m.checkout(m.cursor)
+		case "o":
+			return m, m.openPR()
+		case "y":
+			if b := m.selected(); b != nil {
+				return m, copyCmd(b.Name)
+			}
+		case "d":
+			if b := m.selected(); b != nil && !b.IsTrunk && m.busy == "" {
+				m.confirm = b.Name
+			}
 		case "s":
 			if m.busy == "" {
 				m.busy = "gt sync"
 				// -f: delete merged/closed branches without prompting (prompts
 				// are suppressed by --no-interactive, so without -f they'd survive)
 				return m, runCmd(m.busy, "gt", "sync", "--no-interactive", "-f")
+			}
+		case "S":
+			if m.busy == "" {
+				m.busy = "gt submit"
+				// --no-edit: new PRs get their commit message as title/body
+				return m, runCmd(m.busy, "gt", "submit", "--stack", "--no-interactive", "--no-edit")
 			}
 		case "r":
 			if m.busy == "" {
@@ -225,11 +303,14 @@ func (m model) bottomView() string {
 	if m.busy != "" {
 		status = dimStyle.Render("⏳ " + m.busy + "…")
 	}
+	if m.confirm != "" {
+		status = restackStyle.Render("delete " + m.confirm + "? (y to confirm, any other key to cancel)")
+	}
 	if status == "" {
 		status = " "
 	}
 	b.WriteString(status + "\n")
-	b.WriteString(dimStyle.Render("↕/click select · enter checkout · s sync+prune · r restack · R reload · q quit"))
+	b.WriteString(dimStyle.Render("enter checkout · o open PR · y copy · d delete · s sync+prune · S submit · r restack · q quit"))
 	return b.String()
 }
 
@@ -248,7 +329,8 @@ func (m model) window() (int, int) {
 }
 
 // row renders one branch line: margin, rail gutter, subject, markers, time —
-// padded to the full terminal width.
+// padded to the full terminal width. Rails are uniform width, so every
+// subject starts in the same column.
 func (m model) row(i int) string {
 	br := m.state.Branches[i]
 	current := br.Name == m.state.Current
@@ -293,10 +375,9 @@ func (m model) row(i int) string {
 
 	plain := margin + pre + dot + post + " " + subject
 	pad := max(m.width-lipgloss.Width(plain)-lipgloss.Width(right), 1)
-	line := plain + strings.Repeat(" ", pad) + right
 
 	if i == m.cursor {
-		return selectedStyle.Render(line)
+		return selectedStyle.Render(plain + strings.Repeat(" ", pad) + right)
 	}
 
 	markStyle := okStyle
@@ -310,7 +391,7 @@ func (m model) row(i int) string {
 	if current {
 		styledDot = currentStyle.Render(dot)
 		margin = currentStyle.Render(margin)
-		subject = currentStyle.Render(subject)
+		subject = boldStyle.Render(subject)
 	}
 	return margin + railStyle.Render(pre) + styledDot + railStyle.Render(post) + " " + subject +
 		strings.Repeat(" ", pad) + markStyle.Render(marks) + "  " + dimStyle.Render(fmt.Sprintf("%4s", relTime(br.Time))) + " "
@@ -369,7 +450,7 @@ func main() {
 			if br.IsTrunk || subject == "" {
 				subject = br.Name
 			}
-			fmt.Printf("%s %-10s %-60s restack=%-5v submit=%-5v %s\n",
+			fmt.Printf("%s %s %-60s restack=%-5v submit=%-5v %s\n",
 				cur, br.Rail, subject, br.NeedsRestack, br.NeedsSubmit, relTime(br.Time))
 		}
 		fmt.Printf("dirty files: %d\n", len(state.Dirty))

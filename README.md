@@ -21,7 +21,11 @@ go build && ./stax     # run inside a gt-initialized repo
 |-----|--------|
 | `j` / `k` / wheel | move |
 | `enter` / click selected row | checkout branch (`git switch`) |
+| `o` / right-click | open the branch's PR in Graphite (resolves the number via `gh`) |
+| `y` | copy branch name to clipboard |
+| `d` | delete branch + metadata (`gt delete`, asks `y` to confirm; local-only, children restack onto parent) |
 | `s` | `gt sync -f` (prunes merged/closed branches) |
+| `S` | `gt submit --stack` (creates/updates PRs for the whole stack, commit messages as titles) |
 | `r` | `gt restack` |
 | `R` | reload |
 | `q` | quit |
@@ -33,6 +37,5 @@ The view auto-refreshes every 2s, so changes made by `gt`/git elsewhere show up 
 ## Roadmap (ripping the rest of the sidebar)
 
 - [ ] PR number / CI status via the Graphite API (needs auth token from `~/.graphite_user_config`)
-- [ ] Submit (`gt submit`) with confirm
 - [ ] Uncommitted changes as a collapsible file tree, inline row above trunk
 - [ ] Commit / amend / absorb from inside the TUI

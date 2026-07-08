@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +48,7 @@ type Branch struct {
 type RepoState struct {
 	Root     string
 	Current  string
+	PRBase   string // Graphite PR URL prefix; "" when there is no github remote
 	Branches []Branch
 	Dirty    []string // git status --porcelain lines
 }
@@ -82,7 +84,7 @@ func parseCache(data []byte) (map[string]branchInfo, string, error) {
 // paints the rail gutter: a chain shares its parent's column, each extra
 // sibling stack forks one column right and curves back in at its parent's row.
 func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]refMeta) []Branch {
-	valid := func(name string) []string {
+	rawChildren := func(name string) []string {
 		var out []string
 		for _, ch := range branches[name].Children {
 			if ci, ok := branches[ch]; ok && ci.ValidationResult == "VALID" {
@@ -92,8 +94,34 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 		return out
 	}
 
-	// column assignment: first child continues the parent's column, each
-	// later sibling starts after the previous sibling's subtree width
+	// newest tip commit anywhere in a subtree, for recency ordering
+	newestMemo := map[string]time.Time{}
+	var newest func(name string) time.Time
+	newest = func(name string) time.Time {
+		if t, ok := newestMemo[name]; ok {
+			return t
+		}
+		newestMemo[name] = meta[name].Time // breaks cycles in a corrupt cache
+		t := meta[name].Time
+		for _, ch := range rawChildren(name) {
+			if c := newest(ch); c.After(t) {
+				t = c
+			}
+		}
+		newestMemo[name] = t
+		return t
+	}
+
+	// freshest stack renders on top
+	valid := func(name string) []string {
+		out := rawChildren(name)
+		sort.SliceStable(out, func(i, j int) bool { return newest(out[i]).After(newest(out[j])) })
+		return out
+	}
+
+	// column assignment: trunk's children all share the trunk rail (their
+	// dots sit on one line into trunk, like the sidebar); only genuine
+	// mid-stack forks move right, after the previous sibling's subtree width
 	cols := map[string]int{}
 	laid := map[string]bool{} // guard against cycles in a corrupt cache
 	var layout func(name string, col int) int
@@ -105,7 +133,10 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 		cols[name] = col
 		w := 0
 		for _, ch := range valid(name) {
-			w += layout(ch, col+w)
+			cw := layout(ch, col+w)
+			if name != trunk {
+				w += cw
+			}
 		}
 		return max(w, 1)
 	}
@@ -174,7 +205,7 @@ func displayOrder(branches map[string]branchInfo, trunk string, meta map[string]
 			Name:    name,
 			Subject: meta[name].Subject,
 			Col:     cols[name],
-			Rail:    strings.TrimRight(string(grid[i]), " "),
+			Rail:    string(grid[i]), // uniform width: subjects align in a fixed column
 			IsTrunk: name == trunk,
 			Time:    meta[name].Time,
 		}
@@ -229,6 +260,17 @@ func loadRepoState(dir string) (*RepoState, error) {
 
 	current, _ := git(dir, "symbolic-ref", "--short", "-q", "HEAD")
 
+	prBase := ""
+	if remote, err := git(dir, "remote", "get-url", "origin"); err == nil {
+		// git@github.com:owner/repo.git or https://github.com/owner/repo.git
+		if _, path, ok := strings.Cut(remote, "github.com"); ok {
+			path = strings.Trim(strings.TrimSuffix(path, ".git"), ":/")
+			if strings.Count(path, "/") == 1 {
+				prBase = "https://app.graphite.dev/github/pr/" + path
+			}
+		}
+	}
+
 	var dirty []string
 	if status, _ := git(dir, "status", "--porcelain"); status != "" {
 		dirty = strings.Split(status, "\n")
@@ -237,6 +279,7 @@ func loadRepoState(dir string) (*RepoState, error) {
 	return &RepoState{
 		Root:     root,
 		Current:  current,
+		PRBase:   prBase,
 		Branches: displayOrder(branches, trunk, meta),
 		Dirty:    dirty,
 	}, nil
